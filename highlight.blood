@@ -1,0 +1,93 @@
+namespace lancet.highlight
+
+const STEP: u64 = 64
+const BUDGET: u64 = 6_000
+pub const LONG: u64 = 20_000
+
+pub struct Highlighter { pub lang: str, priv marks: Vec<syntax.Lexer>, pub pending: bool = false }
+
+pub fn Highlighter.new(path: str) -> Highlighter {
+    let lang = lang_of(path)
+    Highlighter { marks: [syntax.start(lang)], lang: move lang }
+}
+
+pub fn lang_of(path: str) -> str {
+    match std.path.extension(path) ?? "" {
+        "blood" => "blood"
+        "rs" => "rust"
+        "swift" => "swift"
+        "kt" | "kts" => "kotlin"
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => "ts"
+        "py" | "pyi" => "python"
+        "sh" | "bash" | "zsh" => "shell"
+        "json" | "jsonc" | "json5" => "json"
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "m" | "mm" => "c"
+        "sql" => "sql"
+        "yaml" | "yml" | "toml" | "ini" | "conf" => "yaml"
+        "diff" | "patch" => "diff"
+        "go" | "java" | "cs" | "php" | "rb" | "zig" | "dart" | "scala" | "lua" | "css" | "scss" | "vue" | "svelte" => "generic"
+        _ => "plain"
+    }
+}
+
+pub fn comment_of(lang: str) -> str {
+    match lang {
+        "python" | "shell" | "yaml" => "#"
+        "sql" => "--"
+        "plain" | "diff" => ""
+        _ => "//"
+    }
+}
+
+pub fn Highlighter.forget(mut h: Highlighter, line: u64) { h.marks.truncate(std.num.max(1, line / STEP + 1)) }
+
+fn lex(mut lx: syntax.Lexer, line: [u8], mut out: Vec<syntax.Span>) {
+    if line.len() > LONG { return }
+    let text = std.text.from_utf8_slice(line) catch { std.Malformed { .. } => return }
+    syntax.lex_line(mut lx, text, mut out)
+}
+
+pub fn Highlighter.reach(mut h: Highlighter, b: lancet.text.Buffer, orig: [u8], line: u64) {
+    h.pending = false
+    if h.lang == "plain" { return }
+    let want = std.num.min(line, b.lines() - 1) / STEP + 1
+    let left = BUDGET / STEP
+    let chunk: Vec<u8> = []
+    let spans: Vec<syntax.Span> = []
+    while h.marks.len() < want {
+        if left == 0 { h.pending = true; return }
+        left -= 1
+        let first = (h.marks.len() - 1) * STEP
+        let lx = h.marks[h.marks.len() - 1]
+        chunk.clear()
+        b.read(orig, b.line_start(orig, first), b.line_start(orig, first + STEP), mut chunk)
+        let at: u64 = 0
+        while at < chunk.len() {
+            let end = std.bytes.find_byte(chunk, at, chunk.len(), '\n')
+            spans.clear()
+            lex(mut lx, chunk[at..end], mut spans)
+            at = end + 1
+        }
+        h.marks.push(lx)
+    }
+}
+
+pub fn Highlighter.at(h: Highlighter, b: lancet.text.Buffer, orig: [u8], line: u64) -> syntax.Lexer {
+    let k = line / STEP
+    if h.lang == "plain" || k >= h.marks.len() { return syntax.start(h.lang) }
+    let lx = h.marks[k]
+    let spans: Vec<syntax.Span> = []
+    let text: Vec<u8> = []
+    for n in k * STEP..line {
+        text.clear()
+        spans.clear()
+        b.read(orig, b.line_start(orig, n), b.line_end(orig, n), mut text)
+        lex(mut lx, text, mut spans)
+    }
+    lx
+}
+
+pub fn paint(mut lx: syntax.Lexer, line: [u8], mut out: Vec<syntax.Span>) {
+    out.clear()
+    lex(mut lx, line, mut out)
+}

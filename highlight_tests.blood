@@ -1,0 +1,50 @@
+namespace lancet.highlight
+
+fn tone_at(h: Highlighter, b: lancet.text.Buffer, orig: [u8], line: u64, col: u64) -> syntax.Tone {
+    let lx = h.at(b, orig, line)
+    let text: Vec<u8> = []
+    b.read(orig, b.line_start(orig, line), b.line_end(orig, line), mut text)
+    let spans: Vec<syntax.Span> = []
+    paint(mut lx, text, mut spans)
+    for s in spans { if col >= s.start && col < s.end { return s.tone } }
+    .Plain
+}
+
+test "language comes from the file name" {
+    assert lang_of("/a/b/main.rs") == "rust"
+    assert lang_of("App.tsx") == "ts"
+    assert lang_of("Makefile") == "plain"
+    assert lang_of("/x.d/readme") == "plain"
+}
+
+test "a block comment opened far above still colours, and an edit takes it back" {
+    let orig: Vec<u8> = []
+    orig.push_str("/* open\n")
+    for _ in 0..500 { orig.push_str("let x = 1;\n") }
+    let b = lancet.text.Buffer.new(orig)
+    let h = Highlighter.new("a.rs")
+    h.reach(b, orig, 400)
+    assert !h.pending
+    assert tone_at(h, b, orig, 400, 0) is .Comment
+    let e = lancet.text.Edits {}
+    e.add(0, 2, "//")
+    let _ = b.edit(orig, e)
+    h.forget(0)
+    h.reach(b, orig, 400)
+    assert tone_at(h, b, orig, 400, 0) is .Keyword
+}
+
+test "a far jump is spread over several steps" {
+    let orig: Vec<u8> = []
+    for _ in 0..20_000 { orig.push_str("fn a() {}\n") }
+    let b = lancet.text.Buffer.new(orig)
+    let h = Highlighter.new("a.rs")
+    let steps: u64 = 0
+    loop {
+        h.reach(b, orig, 19_999)
+        steps += 1
+        if !h.pending { break }
+    }
+    assert steps == 4
+    assert tone_at(h, b, orig, 19_999, 0) is .Keyword
+}

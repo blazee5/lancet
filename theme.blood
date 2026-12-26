@@ -1,0 +1,248 @@
+namespace lancet.theme
+
+pub struct Rule { pub scope: str, pub color: ui.Color }
+
+pub struct Raw { pub dark: bool = true, pub colors: Map<str, ui.Color> = Map.new(), pub rules: Vec<Rule> = [] }
+
+pub struct Theme {
+    pub name: str
+    pub dark: bool
+    pub bg: ui.Color
+    pub fg: ui.Color
+    pub line_no: ui.Color
+    pub line_no_on: ui.Color
+    pub line: ui.Color
+    pub selection: ui.Color
+    pub caret: ui.Color
+    pub hit: ui.Color
+    pub hit_on: ui.Color
+    pub side: ui.Color
+    pub side_fg: ui.Color
+    pub row_on: ui.Color
+    pub tabs: ui.Color
+    pub tab_on: ui.Color
+    pub tab_fg: ui.Color
+    pub border: ui.Color
+    pub popup: ui.Color
+    pub field: ui.Color
+    pub accent: ui.Color
+    pub dim: ui.Color
+    pub tones: Vec<ui.Color>
+}
+
+pub const TONES: u64 = 17
+
+pub fn tone_index(t: syntax.Tone) -> u64 {
+    match t {
+        .Plain => 0
+        .Space => 1
+        .Keyword => 2
+        .StringLit => 3
+        .Comment => 4
+        .Number => 5
+        .Type => 6
+        .Function => 7
+        .Property => 8
+        .Parameter => 9
+        .Variable => 10
+        .Constant => 11
+        .Operator => 12
+        .Punctuation => 13
+        .Addition => 14
+        .Deletion => 15
+        .Info => 16
+    }
+}
+
+fn scopes_of(tone: u64) -> str {
+    match tone {
+        2 => "keyword storage.type storage"
+        3 => "string.quoted string"
+        4 | 16 => "comment.line comment"
+        5 => "constant.numeric constant"
+        6 => "entity.name.type support.type support.class entity.name.class storage.type"
+        7 => "entity.name.function support.function"
+        8 => "support.type.property-name variable.other.property variable.other variable"
+        9 => "variable.parameter variable"
+        10 => "variable.other.readwrite variable.other variable"
+        11 => "constant.language constant.other constant"
+        12 => "keyword.operator"
+        13 => "punctuation.separator punctuation"
+        14 => "markup.inserted"
+        15 => "markup.deleted"
+        _ => ""
+    }
+}
+
+pub fn parse_color(s: str) -> Option<ui.Color> {
+    let b: [u8] = s
+    if b.len() < 4 || b[0] != '#' { return .None }
+    let digits: Vec<u32> = []
+    for i in 1..b.len() {
+        let c = b[i]
+        digits.push(if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { return .None })
+    }
+    let n = digits.len()
+    if n == 3 || n == 4 {
+        let rgb = digits[0] * 0x110000 + digits[1] * 0x1100 + digits[2] * 0x11
+        return .Some(ui.Color.from_rgb(rgb, if n == 4 { (digits[3] * 17).to_f32() / 255.0 } else { 1.0 }))
+    }
+    if n != 6 && n != 8 { return .None }
+    let rgb: u32 = 0
+    for i in 0..6 { rgb = rgb * 16 + digits[i] }
+    .Some(ui.Color.from_rgb(rgb, if n == 8 { (digits[6] * 16 + digits[7]).to_f32() / 255.0 } else { 1.0 }))
+}
+
+pub fn strip_json(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '"' {
+            let from = i
+            i += 1
+            while i < s.len() && s[i] != '"' { i += if s[i] == '\\' { 2 } else { 1 } }
+            i = std.num.min(i + 1, s.len())
+            out.push_bytes(s[from..i])
+        } else if c == '/' && i + 1 < s.len() && s[i + 1] == '/' {
+            i = std.bytes.find_byte(s, i, s.len(), '\n')
+        } else if c == '/' && i + 1 < s.len() && s[i + 1] == '*' {
+            i = std.num.min(std.bytes.find(s, i + 2, s.len(), "*/") + 2, s.len())
+        } else {
+            if c == '}' || c == ']' {
+                let k = out.len()
+                while k > 0 && (out[k - 1] == ' ' || out[k - 1] == '\n' || out[k - 1] == '\r' || out[k - 1] == '\t') { k -= 1 }
+                if k > 0 && out[k - 1] == ',' { out.truncate(k - 1) }
+            }
+            if !(c == 0xEFu8 && i == 0) { out.push(c) } else { i += 2 }
+            i += 1
+        }
+    }
+    out
+}
+
+fn Raw.add_scopes(mut r: Raw, list: str, color: ui.Color) {
+    for part in list.split(",") {
+        let scope = part.trim()
+        if !scope.is_empty() && !scope.contains(" ") { r.rules.push(Rule { scope, color }) }
+    }
+}
+
+pub fn Raw.merge(mut r: Raw, v: std.json.Value) {
+    if v.get_view("type") is .Some(t) { r.dark = !((t.as_str() ?? "dark") == "light") }
+    if v.get_view("colors") is .Some(colors) {
+        if colors is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if parse_color(values.get(i).as_str() ?? "") is .Some(c) { r.colors.insert(keys.get(i).clone(), c) }
+            }
+        }
+    }
+    let .Some(list) = v.get_view("tokenColors") else { return }
+    for i in 0..list.len() {
+        let .Some(rule) = list.at_view(i) else { continue }
+        let .Some(settings) = rule.get_view("settings") else { continue }
+        let .Some(fg) = settings.get_view("foreground") else { continue }
+        let .Some(color) = parse_color(fg.as_str() ?? "") else { continue }
+        let .Some(scope) = rule.get_view("scope") else { continue }
+        if scope.as_str() is .Some(s) { r.add_scopes(s, color) }
+        for k in 0..(if scope.is_array() { scope.len() } else { 0 }) {
+            if scope.at_view(k) is .Some(one) { r.add_scopes(one.as_str() ?? "", color) }
+        }
+    }
+}
+
+fn Raw.scope_color(r: Raw, scope: str) -> Option<ui.Color> {
+    let best: Option<ui.Color> = .None
+    let len: u64 = 0
+    for rule in r.rules {
+        let n = rule.scope.len()
+        if n >= len && scope.starts_with(rule.scope) && (n == scope.len() || scope.byte(n) == '.') {
+            best = .Some(rule.color)
+            len = n
+        }
+    }
+    best
+}
+
+fn Raw.pick(r: Raw, names: str, fallback: ui.Color) -> ui.Color {
+    for n in names.split(" ") {
+        if r.colors.lookup(n) is .Some(c) { return c }
+    }
+    fallback
+}
+
+pub fn Raw.finish(r: Raw, name: str) -> Theme {
+    let bg = r.pick("editor.background", ui.Color.from_rgb(if r.dark { 0x1f1f1f } else { 0xffffff }, 1.0))
+    let fg = r.pick("editor.foreground foreground", ui.Color.from_rgb(if r.dark { 0xcccccc } else { 0x3b3b3b }, 1.0))
+    let accent = r.pick("focusBorder button.background", ui.Color.from_rgb(0x0078d4, 1.0))
+    let tones: Vec<ui.Color> = []
+    for t in 0..TONES {
+        let color = fg
+        for scope in scopes_of(t).split(" ") {
+            if scope.is_empty() { continue }
+            if r.scope_color(scope) is .Some(c) { color = c; break }
+        }
+        tones.push(color)
+    }
+    let side = r.pick("sideBar.background", bg)
+    Theme {
+        name: name.clone(), dark: r.dark, bg, fg
+        line_no: r.pick("editorLineNumber.foreground", ui.Color.mix_srgb(bg, fg, 0.4))
+        line_no_on: r.pick("editorLineNumber.activeForeground", fg)
+        line: r.pick("editor.lineHighlightBackground", fg.with_alpha(0.05))
+        selection: r.pick("editor.selectionBackground selection.background", accent.with_alpha(0.35))
+        caret: r.pick("editorCursor.foreground", fg)
+        hit: r.pick("editor.findMatchHighlightBackground", ui.Color.from_rgb(0xea5c00, 0.33))
+        hit_on: r.pick("editor.findMatchBackground", ui.Color.from_rgb(0x9e6a03, 1.0))
+        side, side_fg: r.pick("sideBar.foreground foreground", fg)
+        row_on: r.pick("list.activeSelectionBackground list.inactiveSelectionBackground", fg.with_alpha(0.12))
+        tabs: r.pick("editorGroupHeader.tabsBackground tab.inactiveBackground", side)
+        tab_on: r.pick("tab.activeBackground", bg)
+        tab_fg: r.pick("tab.activeForeground", fg)
+        border: r.pick("editorGroup.border sideBar.border panel.border", fg.with_alpha(0.12))
+        popup: r.pick("quickInput.background editorWidget.background dropdown.background", side)
+        field: r.pick("input.background", ui.Color.mix_srgb(bg, fg, 0.08))
+        accent, dim: r.pick("tab.inactiveForeground descriptionForeground", ui.Color.mix_srgb(bg, fg, 0.55))
+        tones: move tones
+    }
+}
+
+fn c(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn default_dark() -> Theme {
+    let fg = c(0xc9cdd6)
+    Theme {
+        name: "Lancet Dark", dark: true, bg: c(0x14161a), fg
+        line_no: c(0x4a505c), line_no_on: c(0xaab1bf), line: c(0xffffff).with_alpha(0.035), selection: c(0x3d6fb8).with_alpha(0.45), caret: c(0xff6b5e)
+        hit: c(0xe5b454).with_alpha(0.28), hit_on: c(0xe5b454).with_alpha(0.6)
+        side: c(0x101215), side_fg: c(0xa4aab6), row_on: c(0x262b34), tabs: c(0x101215), tab_on: c(0x14161a), tab_fg: c(0xe6e9ef)
+        border: c(0x23272f), popup: c(0x1b1e24), field: c(0x101215), accent: c(0xff6b5e), dim: c(0x737a88)
+        tones: [fg, fg, c(0xff7b72), c(0x9ece8a), c(0x5f6675), c(0xe5b454), c(0x6cc4d6), c(0x7fb0ff), c(0xd4b8ff), c(0xe9c7a1), fg, c(0xe5b454), c(0x8f97a6), c(0x7d8594), c(0x9ece8a), c(0xff7b72), c(0x5f6675)]
+    }
+}
+
+pub fn default_light() -> Theme {
+    let fg = c(0x24292f)
+    Theme {
+        name: "Lancet Light", dark: false, bg: c(0xfcfcfb), fg
+        line_no: c(0xb3b7be), line_no_on: c(0x4b515b), line: c(0x000000).with_alpha(0.035), selection: c(0x5b9bff).with_alpha(0.32), caret: c(0xd63a2b)
+        hit: c(0xf0b429).with_alpha(0.32), hit_on: c(0xf0b429).with_alpha(0.7)
+        side: c(0xf3f3f1), side_fg: c(0x4b515b), row_on: c(0xe2e3e2), tabs: c(0xf3f3f1), tab_on: c(0xfcfcfb), tab_fg: c(0x24292f)
+        border: c(0xe1e2e0), popup: c(0xffffff), field: c(0xf3f3f1), accent: c(0xd63a2b), dim: c(0x868c96)
+        tones: [fg, fg, c(0xc2342b), c(0x2f7d32), c(0x8b919b), c(0xa15c00), c(0x0b7285), c(0x1f5fcc), c(0x7a3fc4), c(0x8a4b08), fg, c(0xa15c00), c(0x5b626d), c(0x6b727d), c(0x2f7d32), c(0xc2342b), c(0x8b919b)]
+    }
+}
+
+fn load_raw(path: str, depth: u64, mut r: Raw) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let v = std.json.Value.parse_bytes(strip_json(std.sys.Fs.read(path)?))?
+    if depth < 8 && v.get_view("include") is .Some(inc) {
+        load_raw(std.path.join(std.path.parent(path) ?? ".", inc.as_str() ?? ""), depth + 1, mut r)?
+    }
+    r.merge(v)
+}
+
+pub fn load(path: str, name: str) -> Theme needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let r = Raw {}
+    load_raw(path, 0, mut r)?
+    r.finish(name)
+}

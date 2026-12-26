@@ -1,0 +1,37 @@
+namespace lancet.theme
+
+test "a VS Code theme with comments, trailing commas and an include loads" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/base.json", "{\"type\":\"dark\",\"colors\":{\"editor.background\":\"#101010\",\"editor.foreground\":\"#eee\"},\"tokenColors\":[{\"scope\":\"comment\",\"settings\":{\"foreground\":\"#00ff00\"}}]}")?
+        std.sys.write_text("/t.json", """
+{
+    // the base
+    "include": "./base.json",
+    "colors": { "editor.background": "#202020", /* wins */ },
+    "tokenColors": [
+        { "scope": ["string", "constant.numeric, entity.name.function"], "settings": { "foreground": "#ff0000" } },
+        { "scope": "string.quoted.double", "settings": { "foreground": "#0000ff" } },
+        { "scope": "source.css string", "settings": { "foreground": "#0000ff" } },
+    ],
+}
+""")?
+        let t = load("/t.json", "T")?
+        assert t.bg == ui.Color.from_rgb(0x202020, 1.0)
+        assert t.fg == ui.Color.from_rgb(0xeeeeee, 1.0)
+        assert t.tones[tone_index(.Comment)] == ui.Color.from_rgb(0x00ff00, 1.0)
+        assert t.tones[tone_index(.StringLit)] == ui.Color.from_rgb(0xff0000, 1.0)
+        assert t.tones[tone_index(.Function)] == ui.Color.from_rgb(0xff0000, 1.0)
+        assert t.tones[tone_index(.Keyword)] == t.fg
+    }
+}
+
+test "colours parse with and without alpha" {
+    assert parse_color("#fff") == .Some(ui.Color.from_rgb(0xffffff, 1.0))
+    assert parse_color("#11223380") == .Some(ui.Color.from_rgb(0x112233, 128.0 / 255.0))
+    assert parse_color("red").is_none()
+    assert parse_color("#12").is_none()
+}
+
+test "stripping keeps slashes and commas inside strings" {
+    assert (std.text.from_utf8(strip_json("{\"a\": \"//,}\", }")) ?? "") == "{\"a\": \"//,}\"}"
+}
