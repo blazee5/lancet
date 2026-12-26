@@ -22,7 +22,8 @@ No Electron, no web view. One 2.5 MB file.
 | 33 KB file: memory | **53 MB** | 131 MB | 990 MB |
 
 Apple M5 Pro, 24 GB, macOS 27.2, file already in the system cache, clean profiles without extensions, one to four runs
-each on an otherwise idle machine. On a busy one every number gets several times worse, Lancet's too.
+each. The machine matters: with a simulator and a game engine running next to it, Lancet took 0.5 to 4.5 s to open the
+same log.
 
 **"Finished loading" is not "text on screen".** It is the moment the app stops working hard: under 8% of one core for a
 second. Zed shows the start of the file long before that, after roughly three seconds, and keeps loading behind it. By
