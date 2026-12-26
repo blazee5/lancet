@@ -1,53 +1,105 @@
 namespace lancet
 
-@derive(Copy, Eq) pub enum Msg { Quit, Typed(u64) }
-pub struct State { typed: u64 = 0, note: str = "" }
+const WIN: u64 = 1
 
-fn draw(file: [u8], s: State, mut v: ui.View<Msg>) {
-    let bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1e2127, 1.0)) })
-    let mono = ui.Font.sized(13.0, ui.FACE_MONO)
-    v.stack("editor", ui.Box { h: .Fill, style: bg }) { mut v =>
-        v.on_input() { move ev => match ev.kind {
-            .Text(t) => ui.Reply.Send(.Typed(t.len()))
-            .Key { key, .. } => if key is .Escape { ui.Reply.Send(.Quit) } else { .Pass }
-            _ => .Pass
-        } }
-        let at: u64 = 0
-        for row in 0..30u64 {
-            let end = std.bytes.find_byte(file, at, file.len(), '\n')
-            let line = std.text.from_utf8_slice(file[at..end]) ?? "?"
-            let _ = v.paint_text(line, ui.PaintText {
-                at: ui.Rect { x: 60.0, y: 8.0 + row.to_f32() * 20.0, w: 900.0, h: 20.0 }
-                color: ui.Color.from_rgb(0xabb2bf, 1.0), font: mono
-            })
-            if end >= file.len() { break }
-            at = end + 1
-        }
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 60.0, y: 8.0, w: 2.0, h: 20.0 }, fill: ui.Color.from_rgb(0x528bff, 1.0) })
-    }
+fn title(a: lancet.app.App) -> str {
+    if a.tabs.is_empty() { return "Lancet" }
+    let t = a.tabs[a.active]
+    if a.root.is_empty() { t.name.clone() } else { "${t.name} — ${std.path.file_name(a.root) ?? a.root.clone()}" }
+}
+
+fn shell(a: lancet.app.App, mut sh: ui.app.Shell<u64, lancet.app.Msg>) {
+    sh.window(WIN, title(a), 1200.0, 800.0)
+    sh.on_close(.Close)
+    sh.on_change({ i => .Info(i) })
+    if a.focused && a.blink < 22 { sh.every("blink", std.time.millis(530), .Blink) }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
-        try {
-            let args = std.os.args()
-            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[0]))?
-            let st = State {}
-            let w = ui.Scene.open<Msg>(256, 900.0, 640.0)
-            let sh = ui.Window.open(900.0, 640.0, "lancet", ui.tokens.Theme.Dark, ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(900.0, 640.0) }.headless_mode(.Retina2x))
-            let kind = w.step_with(st, mut sh, ui.OutlineText {}, { s, mut v => draw(map.view_of(), s, mut v) })
-            let _ = sh.present_offscreen(mut w, kind, false)
-            let m = sh.font_metrics(13.0, ui.FACE_MONO)
-            if m is .Some(fm) { dbg(fm.ascent) }
-            dbg(sh.measure_text("MMMMMMMMMM", 13.0, ui.FACE_MONO, ""))
-            dbg(sh.measure_text("iiiiiiiiii", 13.0, ui.FACE_MONO, ""))
-            dbg(sh.screenshot(args[1]))
-            sh.close()
-            std.ReadMap.close(move map)?
-            0
-        } catch {
-            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io: $path"); 1 }
-            _ => 1
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } { run() }
+}
+
+fn run() -> u8 needs { std.sys.Fs, std.sys.Env, ui.WindowHost, ui.desktop.Host } {
+    let a = lancet.app.App.new(lancet.theme.default_dark())
+    let files = lancet.app.Files.new()
+    let home = std.os.env("HOME") ?? ""
+    try {
+        let keys = std.sys.Fs.read("$home/Library/Application Support/Code/User/keybindings.json")?
+        lancet.keys.merge_user(mut a.bindings, std.json.Value.parse_bytes(lancet.theme.strip_json(keys))?)
+    } catch { std.sys.IoError { .. } => (), std.json.Bad { .. } => a.note = "keybindings.json is not valid JSON" }
+    for arg in std.os.args() { lancet.io.open(mut a, mut files, std.path.resolve(arg) catch { std.sys.IoError { .. } => arg.clone() }) }
+    let shelf = lancet.io.Shelf {}
+    let pending: lancet.io.Pending = .Calm
+    let r = ui.app.Runner.open<u64, lancet.app.Msg>()
+    let pt: f32 = 0.0
+    let live = true
+    while live && r.next(mut a, { s, mut sh => shell(s, mut sh) }, { _, s, mut v => lancet.view.draw(s, files, mut v) }, { mut s, move m, mut c =>
+        if m is .Info(_) { c.focus(ui.key("root")) }
+        lancet.app.update(mut s, files, move m)
+    }) {
+        if a.font_pt != pt {
+            pt = a.font_pt
+            let _ = r.with_window(WIN) { mut sh => a.cell = sh.measure_text("MMMMMMMMMM", pt, ui.FACE_MONO, "") / 10.0 }
+            r.wake_now()
         }
+        let effects = std.mem.take(mut a.effects)
+        if !effects.is_empty() { r.wake_now() }
+        for e in effects {
+            let was = pending
+            pending = .Calm
+            match e {
+                .Open { path } => lancet.io.open(mut a, mut files, path)
+                .PickFile => pick(mut a, mut files, false)
+                .PickFolder => pick(mut a, mut files, true)
+                .Save { ix } => { let _ = lancet.io.write(mut a, files, ix) }
+                .SaveAs { ix } => save_as(mut a, files, ix)
+                .Close { ix } => {
+                    if a.tabs[ix].doc.is_dirty() && was != .Close(ix) {
+                        pending = .Close(ix)
+                        a.note = "${a.tabs[ix].name} has unsaved changes. Save with ⌘S, or close again to discard them."
+                    } else { lancet.io.close(mut a, mut files, ix) }
+                }
+                .Quit => {
+                    if a.tabs.view_of().any({ t => t.doc.is_dirty() }) && was != .Quit {
+                        pending = .Quit
+                        a.note = "There are unsaved changes. Quit again to discard them."
+                    } else { live = false }
+                }
+                .Copy { text } => { let _ = r.with_window(WIN) { mut sh => { let _ = sh.clipboard_write(text) } } }
+                .Paste => {
+                    let got: Option<str> = .None
+                    let _ = r.with_window(WIN) { mut sh => got = sh.clipboard_read() }
+                    if move got is .Some(s) { a.pasted(files, move s) }
+                }
+                .List { path } => lancet.io.list(mut a, path)
+                .Walk => a.set_items(files, lancet.io.project_files(a.root))
+                .Themes => {
+                    shelf = lancet.io.find_themes(home)
+                    a.set_items(files, shelf.names.clone())
+                }
+                .Theme { name } => lancet.io.set_theme(mut a, shelf, name)
+                .CheckDisk => lancet.io.check_disk(mut a, mut files)
+            }
+        }
+        if a.step(files) { r.wake_now() }
     }
+    r.close()
+    files.close()
+    0
+}
+
+fn pick(mut a: lancet.app.App, mut files: lancet.app.Files, folder: bool) needs { std.sys.Fs, ui.desktop.Host } {
+    let opts = ui.desktop.OpenFileOptions { can_choose_files: !folder, can_choose_directories: folder, allows_multiple: !folder }
+    let got = ui.desktop.open_files(opts) catch { _ => { a.note = "The file dialog failed"; return } }
+    let .Some(paths) = got else { return }
+    for p in paths { if folder { lancet.io.set_root(mut a, p) } else { lancet.io.open(mut a, mut files, p) } }
+}
+
+fn save_as(mut a: lancet.app.App, files: lancet.app.Files, ix: u64) needs { std.sys.Fs, ui.desktop.Host } {
+    let got = ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(a.tabs[ix].name.clone()) }) catch { _ => { a.note = "The save dialog failed"; return } }
+    let .Some(path) = got else { return }
+    a.tabs[ix].name = std.path.file_name(path) ?? path.clone()
+    a.tabs[ix].hl = lancet.highlight.Highlighter.new(path)
+    a.tabs[ix].path = path
+    let _ = lancet.io.write(mut a, files, ix)
 }

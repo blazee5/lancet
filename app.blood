@@ -1,0 +1,859 @@
+namespace lancet.app
+
+pub linear struct Files { priv maps: Vec<std.ReadMap> }
+
+pub fn Files.new() -> Files { Files { maps: Vec.new_linear() } }
+pub fn Files.view(f: Files, ix: u64) -> [u8] { f.maps.view_linear()[ix].view_of() }
+pub fn Files.push(mut f: Files, move m: std.ReadMap) { f.maps.push_linear(move m) }
+pub fn Files.drop(mut f: Files, ix: u64) {
+    if f.maps.try_remove(ix) is .Some(m) { let _ = try std.ReadMap.close(move m) }
+}
+pub fn Files.swap(mut f: Files, ix: u64, move m: std.ReadMap) {
+    f.maps.push_linear(move m)
+    f.maps.swap(ix, f.maps.len_linear() - 1)
+    f.drop(f.maps.len_linear() - 1)
+}
+pub fn Files.close(move f: Files) {
+    let Files { maps } = move f
+    Vec.drain_with(move maps) { move m => { let _ = try std.ReadMap.close(move m) } }
+}
+
+pub struct Tab {
+    pub doc: lancet.doc.Doc
+    pub path: str
+    pub name: str
+    pub hl: lancet.highlight.Highlighter
+    pub scroll: f64 = 0.0
+    pub scroll_x: f32 = 0.0
+    pub disk_ns: u64 = 0
+    pub stale: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Focus { Text, Find, Replace, Palette }
+
+@derive(Copy, Eq)
+pub enum Unit { Char, Word, Line }
+
+@derive(Copy, Eq)
+pub enum Drag { Idle, Select { unit: Unit, base: lancet.doc.Caret }, Bar { grab: f32 }, Side }
+
+pub struct Find {
+    pub open: bool = false
+    pub replacing: bool = false
+    pub field: lancet.doc.Doc
+    pub with: lancet.doc.Doc
+    pub fold: bool = true
+    pub word: bool = false
+    pub query: lancet.search.Query
+    pub hits: Vec<lancet.search.Hit> = []
+    pub head: Vec<lancet.search.Hit> = []
+    pub start: u64 = 0
+    pub at: u64 = 0
+    pub phase: Phase = .Done
+    pub jump: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Tail, Head, Done }
+
+@derive(Copy, Eq)
+pub enum Mode { Files, Commands, Line, Themes }
+
+pub struct Palette {
+    pub open: bool = false
+    pub mode: Mode = .Files
+    pub field: lancet.doc.Doc
+    pub items: Vec<str> = []
+    pub shown: Vec<u64> = []
+    pub pick: u64 = 0
+}
+
+pub struct Node { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool = false }
+
+pub enum Effect {
+    Open { path: str }, PickFile, PickFolder, Close { ix: u64 }, Save { ix: u64 }, SaveAs { ix: u64 }
+    Copy { text: str }, Paste, List { path: str }, Walk, Themes, Theme { name: str }, CheckDisk, Quit
+}
+
+pub struct App {
+    pub tabs: Vec<Tab> = []
+    pub active: u64 = 0
+    pub theme: lancet.theme.Theme
+    pub bindings: Vec<lancet.keys.Binding>
+    pub w: f32 = 1200.0
+    pub h: f32 = 800.0
+    pub font_pt: f32 = 13.0
+    pub cell: f32 = 8.0
+    pub focus: Focus = .Text
+    pub find: Find
+    pub palette: Palette
+    pub root: str = ""
+    pub tree: Vec<Node> = []
+    pub tree_scroll: f32 = 0.0
+    pub side_on: bool = false
+    pub side_w: f32 = 240.0
+    pub drag: Drag = .Idle
+    pub hover_x: f32 = 0.0
+    pub hover_y: f32 = 0.0
+    pub blink: u64 = 0
+    pub focused: bool = true
+    pub note: str = ""
+    pub composing: str = ""
+    pub effects: Vec<Effect> = []
+}
+
+pub enum Msg { Input(ui.InputEvent), Info(ui.WindowInfo), Blink, Close }
+
+enum Act {
+    Move { m: lancet.doc.Motion, extend: bool }, Delete(lancet.doc.Motion), Type(str), Paste(str), Newline, Tab, Outdent
+    Undo, Redo, Cut, Copy, SelectAll
+}
+
+pub const TABS_H: f32 = 36.0
+pub const STATUS_H: f32 = 24.0
+pub const ROW_H: f32 = 24.0
+pub const FIND_H: f32 = 38.0
+pub const TAB_W: f32 = 168.0
+pub const POPUP_W: f32 = 600.0
+pub const POPUP_ROWS: u64 = 12
+pub const BAR_W: f32 = 12.0
+const SCAN_STEP: u64 = 50_331_648
+const MOST_HITS: u64 = 1_000_000
+
+pub fn App.new(theme: lancet.theme.Theme) -> App {
+    App {
+        theme: theme.clone(), bindings: lancet.keys.defaults()
+        find: Find { field: lancet.doc.Doc.new([]), with: lancet.doc.Doc.new([]), query: lancet.search.Query.new([], true, false) }
+        palette: Palette { field: lancet.doc.Doc.new([]) }
+    }
+}
+
+pub struct Frame { pub side: ui.Rect, pub tabs: ui.Rect, pub find: ui.Rect, pub text: ui.Rect, pub status: ui.Rect, pub gutter: f32, pub popup: ui.Rect }
+
+fn box(x: f32, y: f32, w: f32, h: f32) -> ui.Rect { ui.Rect { x, y, w: std.num.max(w, 0.0), h: std.num.max(h, 0.0) } }
+
+pub fn inside(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+pub fn App.line_h(a: App) -> f32 { std.f32.round(a.font_pt * 1.55) }
+
+pub fn App.frame(a: App) -> Frame {
+    let side = if a.side_on { a.side_w } else { 0.0 }
+    let find = if !a.find.open { 0.0 } else if a.find.replacing { FIND_H * 2.0 } else { FIND_H }
+    let top = TABS_H + find
+    let digits: u64 = 1
+    if !a.tabs.is_empty() {
+        let n = a.tabs[a.active].doc.buf.lines()
+        while n >= 10 { n /= 10; digits += 1 }
+    }
+    let popup_w = std.num.min(POPUP_W, a.w - 40.0)
+    let rows = std.num.min(a.palette.shown.len(), POPUP_ROWS)
+    Frame {
+        side: box(0.0, 0.0, side, a.h - STATUS_H), tabs: box(side, 0.0, a.w - side, TABS_H), find: box(side, TABS_H, a.w - side, find)
+        text: box(side, top, a.w - side, a.h - top - STATUS_H), status: box(0.0, a.h - STATUS_H, a.w, STATUS_H)
+        gutter: std.f32.round(std.num.max(digits, 3).to_f32() * a.cell + 34.0)
+        popup: box((a.w - popup_w) / 2.0, 60.0, popup_w, 44.0 + rows.to_f32() * ROW_H + (if rows > 0 { 8.0 } else { 0.0 }))
+    }
+}
+
+pub fn App.rows(a: App) -> u64 { std.num.max((a.frame().text.h / a.line_h()).to_u64(), 1) }
+
+pub fn field_text(d: lancet.doc.Doc) -> str {
+    let out: Vec<u8> = []
+    d.buf.read([], 0, d.buf.len(), mut out)
+    std.text.from_utf8(out) ?? ""
+}
+
+fn act(mut d: lancet.doc.Doc, orig: [u8], what: Act, single: bool) {
+    match what {
+        .Move { m, extend } => d.move_by(orig, m, extend)
+        .Delete(m) => d.delete(orig, m)
+        .Type(s) => if single { d.insert(orig, s) } else { d.type_text(orig, s) }
+        .Paste(s) => if single { d.paste(orig, s.replace("\n", " ")) } else { d.paste(orig, s) }
+        .Newline => if !single { d.newline(orig) }
+        .Tab => if !single { d.tab_key(orig) }
+        .Outdent => if !single { d.outdent_lines(orig) }
+        .Undo => { let _ = d.undo(orig) }
+        .Redo => { let _ = d.redo(orig) }
+        .SelectAll => d.select_all()
+        .Cut | .Copy => ()
+    }
+}
+
+fn App.act(mut a: App, files: Files, what: Act) {
+    a.blink = 0
+    if what is .Cut | .Copy {
+        a.take_copy(files, what is .Cut)
+        return
+    }
+    match a.focus {
+        .Text => {
+            if a.tabs.is_empty() { return }
+            act(mut a.tabs[a.active].doc, files.view(a.active), what, false)
+            a.after(files, !(what is .SelectAll))
+        }
+        .Find => {
+            act(mut a.find.field, [], what, true)
+            if !(what is .Move { .. } | .SelectAll) { a.research(files, true) }
+        }
+        .Replace => act(mut a.find.with, [], what, true)
+        .Palette => {
+            act(mut a.palette.field, [], what, true)
+            if !(what is .Move { .. } | .SelectAll) { a.refilter(files) }
+        }
+    }
+}
+
+fn App.take_copy(mut a: App, files: Files, cut: bool) {
+    let bytes: Vec<u8> = match a.focus {
+        .Text => {
+            if a.tabs.is_empty() { return }
+            let orig = files.view(a.active)
+            let out = if cut { a.tabs[a.active].doc.cut(orig) } else { a.tabs[a.active].doc.selected(orig) }
+            a.after(files, cut)
+            out
+        }
+        .Find => if cut { a.find.field.cut([]) } else { a.find.field.selected([]) }
+        .Replace => if cut { a.find.with.cut([]) } else { a.find.with.selected([]) }
+        .Palette => if cut { a.palette.field.cut([]) } else { a.palette.field.selected([]) }
+    }
+    a.effects.push(.Copy { text: std.text.from_utf8(bytes) ?? "" })
+}
+
+pub fn App.pasted(mut a: App, files: Files, move text: str) { a.act(files, .Paste(text.replace("\r\n", "\n"))) }
+
+pub fn App.after(mut a: App, files: Files, show: bool) {
+    let orig = files.view(a.active)
+    let low = a.tabs[a.active].doc.low
+    if low != std.u64.MAX {
+        let line = a.tabs[a.active].doc.buf.line_of(orig, low)
+        a.tabs[a.active].hl.forget(line)
+        a.tabs[a.active].doc.low = std.u64.MAX
+        a.note = ""
+        if a.find.open { a.research(files, false) }
+    }
+    if show { a.reveal(files) }
+}
+
+pub fn App.reveal(mut a: App, files: Files) {
+    let orig = files.view(a.active)
+    let rows = a.rows().to_f64()
+    let f = a.frame()
+    let cell = a.cell
+    let t = a.tabs[a.active].doc.main().head
+    let line = a.tabs[a.active].doc.buf.line_of(orig, t).to_f64()
+    let col = a.tabs[a.active].doc.col_of(orig, t)
+    let top = a.tabs[a.active].scroll
+    let pad = std.num.min(2.0, (rows - 1.0) / 2.0)
+    if line < top - rows || line > top + rows * 2.0 {
+        top = line - rows / 2.0
+    } else if line < top + pad {
+        top = line - pad
+    } else if line > top + rows - 1.0 - pad {
+        top = line - rows + 1.0 + pad
+    }
+    a.scroll_to(top)
+    let x = col.to_f32() * cell
+    let wide = f.text.w - f.gutter - BAR_W
+    let left = a.tabs[a.active].scroll_x
+    if x < left + cell * 2.0 { left = x - cell * 2.0 } else if x > left + wide - cell * 4.0 { left = x - wide + cell * 4.0 }
+    a.tabs[a.active].scroll_x = std.num.max(left, 0.0)
+}
+
+fn App.scroll_to(mut a: App, top: f64) {
+    let last = (a.tabs[a.active].doc.buf.lines() - 1).to_f64()
+    a.tabs[a.active].scroll = std.num.max(std.num.min(top, last), 0.0)
+}
+
+pub fn App.run(mut a: App, files: Files, c: lancet.keys.Command) {
+    a.blink = 0
+    match c {
+        .New => { a.effects.push(.Open { path: "" }); return }
+        .Open => { a.effects.push(.PickFile); return }
+        .OpenFolder => { a.effects.push(.PickFolder); return }
+        .Quit => { a.effects.push(.Quit); return }
+        .Undo => { a.act(files, .Undo); return }
+        .Redo => { a.act(files, .Redo); return }
+        .Cut => { a.act(files, .Cut); return }
+        .Copy => { a.act(files, .Copy); return }
+        .Paste => { a.effects.push(.Paste); return }
+        .SelectAll => { a.act(files, .SelectAll); return }
+        .Files => { a.show_palette(files, .Files); return }
+        .Commands => { a.show_palette(files, .Commands); return }
+        .Theme => { a.show_palette(files, .Themes); return }
+        .Sidebar => {
+            a.side_on = !a.side_on
+            if a.side_on && a.root.is_empty() { a.effects.push(.PickFolder) }
+            return
+        }
+        .ZoomIn => { a.font_pt = std.num.min(a.font_pt + 1.0, 40.0); return }
+        .ZoomOut => { a.font_pt = std.num.max(a.font_pt - 1.0, 7.0); return }
+        .ZoomReset => { a.font_pt = 13.0; return }
+        _ => ()
+    }
+    if a.tabs.is_empty() { return }
+    let ix = a.active
+    let orig = files.view(ix)
+    let n = a.tabs.len()
+    match c {
+        .Save => a.effects.push(if a.tabs[ix].path.is_empty() { Effect.SaveAs { ix } } else { Effect.Save { ix } })
+        .SaveAs => a.effects.push(.SaveAs { ix })
+        .CloseTab => a.effects.push(.Close { ix })
+        .NextTab => a.select_tab(files, (ix + 1) % n)
+        .PrevTab => a.select_tab(files, (ix + n - 1) % n)
+        .GoToLine => a.show_palette(files, .Line)
+        .Find | .Replace => a.open_find(files, c is .Replace)
+        .FindNext => a.step_hit(files, true)
+        .FindPrev => a.step_hit(files, false)
+        .SelectLine => { a.tabs[ix].doc.select_lines(orig); a.after(files, false) }
+        .AddNext => a.add_next(files)
+        .AddAll => a.add_all(files)
+        .CaretUp => { a.tabs[ix].doc.add_vertical(orig, true); a.after(files, true) }
+        .CaretDown => { a.tabs[ix].doc.add_vertical(orig, false); a.after(files, true) }
+        .Comment => { a.tabs[ix].doc.toggle_comment(orig, lancet.highlight.comment_of(a.tabs[ix].hl.lang)); a.after(files, true) }
+        .Indent => { a.tabs[ix].doc.indent_lines(orig); a.after(files, true) }
+        .Outdent => { a.tabs[ix].doc.outdent_lines(orig); a.after(files, true) }
+        .LineUp => { a.tabs[ix].doc.move_lines(orig, true); a.after(files, true) }
+        .LineDown => { a.tabs[ix].doc.move_lines(orig, false); a.after(files, true) }
+        .CopyUp => { a.tabs[ix].doc.duplicate_lines(orig, true); a.after(files, true) }
+        .CopyDown => { a.tabs[ix].doc.duplicate_lines(orig, false); a.after(files, true) }
+        .DeleteLine => { a.tabs[ix].doc.delete_lines(orig); a.after(files, true) }
+        .LineBelow => {
+            a.tabs[ix].doc.move_by(orig, .LineEnd, false)
+            a.tabs[ix].doc.newline(orig)
+            a.after(files, true)
+        }
+        _ => ()
+    }
+}
+
+pub fn App.select_tab(mut a: App, files: Files, ix: u64) {
+    if ix >= a.tabs.len() { return }
+    a.active = ix
+    a.focus = .Text
+    a.drag = .Idle
+    if a.find.open { a.research(files, false) }
+}
+
+fn App.open_find(mut a: App, files: Files, replacing: bool) {
+    let c = a.tabs[a.active].doc.main()
+    let picked: Vec<u8> = []
+    if !c.is_empty() && c.hi() - c.lo() < 200 { a.tabs[a.active].doc.buf.read(files.view(a.active), c.lo(), c.hi(), mut picked) }
+    a.find.open = true
+    a.find.replacing = replacing
+    a.focus = .Find
+    a.find.field.select_all()
+    if !picked.is_empty() && !picked.contains('\n') {
+        a.find.field.insert([], picked)
+        a.find.field.select_all()
+    }
+    a.research(files, false)
+}
+
+fn App.research(mut a: App, files: Files, jump: bool) {
+    let needle = std.bytes.of_str(field_text(a.find.field))
+    a.find.query = lancet.search.Query.new(needle, a.find.fold, a.find.word)
+    a.find.hits.clear()
+    a.find.head.clear()
+    a.find.jump = jump
+    if needle.is_empty() || a.tabs.is_empty() { a.find.phase = .Done; return }
+    let orig = files.view(a.active)
+    let from = a.tabs[a.active].doc.main().lo()
+    a.find.start = a.tabs[a.active].doc.buf.line_start(orig, a.tabs[a.active].doc.buf.line_of(orig, from))
+    a.find.at = a.find.start
+    a.find.phase = .Tail
+    let _ = a.scan(files)
+}
+
+fn App.scan(mut a: App, files: Files) -> bool {
+    if a.find.phase is .Done || a.tabs.is_empty() { return false }
+    let orig = files.view(a.active)
+    let len = a.tabs[a.active].doc.buf.len()
+    let from = a.find.at
+    if a.find.phase is .Tail {
+        let to = std.num.min(from + SCAN_STEP, len)
+        a.find.query.scan(a.tabs[a.active].doc.buf, orig, from, to, MOST_HITS, mut a.find.hits)
+        a.find.at = to
+        if to == len || a.find.hits.len() == MOST_HITS { a.find.phase = .Head; a.find.at = 0 }
+    } else {
+        let to = std.num.min(from + SCAN_STEP, a.find.start)
+        a.find.query.scan(a.tabs[a.active].doc.buf, orig, from, to, MOST_HITS - a.find.hits.len(), mut a.find.head)
+        a.find.at = to
+        if to == a.find.start || a.find.head.len() + a.find.hits.len() == MOST_HITS {
+            let all = std.mem.take(mut a.find.head)
+            all.append_move(std.mem.take(mut a.find.hits))
+            a.find.hits = move all
+            a.find.phase = .Done
+        }
+    }
+    if a.find.jump && !a.find.hits.is_empty() {
+        a.find.jump = false
+        let at = a.tabs[a.active].doc.main().lo()
+        let k = std.slice.partition_point(a.find.hits.view_of()) { h => h.from < at }
+        a.pick_hit(files, if k < a.find.hits.len() { k } else { 0 })
+    }
+    !(a.find.phase is .Done)
+}
+
+fn App.pick_hit(mut a: App, files: Files, k: u64) {
+    let h = a.find.hits[k]
+    a.tabs[a.active].doc.set_carets([lancet.doc.Caret { anchor: h.from, head: h.to }])
+    a.reveal(files)
+}
+
+pub fn App.hit_index(a: App) -> Option<u64> {
+    if a.tabs.is_empty() { return .None }
+    let c = a.tabs[a.active].doc.main()
+    let k = std.slice.partition_point(a.find.hits.view_of()) { h => h.from < c.lo() }
+    if k < a.find.hits.len() && a.find.hits[k].from == c.lo() && a.find.hits[k].to == c.hi() { .Some(k) } else { .None }
+}
+
+fn App.step_hit(mut a: App, files: Files, forward: bool) {
+    let n = a.find.hits.len()
+    if n == 0 { return }
+    let c = a.tabs[a.active].doc.main()
+    let k = if forward {
+        std.slice.partition_point(a.find.hits.view_of()) { h => h.from < c.hi() }
+    } else {
+        std.slice.partition_point(a.find.hits.view_of()) { h => h.from < c.lo() } + n - 1
+    }
+    a.pick_hit(files, k % n)
+}
+
+fn App.replace_hit(mut a: App, files: Files) {
+    if a.hit_index() is .Some(_) {
+        a.tabs[a.active].doc.paste(files.view(a.active), field_text(a.find.with))
+        a.after(files, true)
+    }
+    a.step_hit(files, true)
+}
+
+fn App.replace_hits(mut a: App, files: Files) {
+    if !(a.find.phase is .Done) || a.find.hits.is_empty() { return }
+    let n = a.find.hits.len()
+    a.tabs[a.active].doc.replace_all(files.view(a.active), a.find.hits, field_text(a.find.with))
+    a.after(files, true)
+    a.note = "Replaced $n"
+}
+
+fn App.word_query(mut a: App, files: Files) -> Option<lancet.search.Query> {
+    let orig = files.view(a.active)
+    let c = a.tabs[a.active].doc.main()
+    if c.is_empty() {
+        let w = a.tabs[a.active].doc.word_at(orig, c.head)
+        let next = a.tabs[a.active].doc.carets.clone()
+        next[next.len() - 1] = w
+        a.tabs[a.active].doc.set_carets(move next)
+        return .None
+    }
+    let needle: Vec<u8> = []
+    a.tabs[a.active].doc.buf.read(orig, c.lo(), std.num.min(c.hi(), c.lo() + 10_000), mut needle)
+    .Some(lancet.search.Query.new(needle, false, false))
+}
+
+fn App.add_next(mut a: App, files: Files) {
+    let .Some(q) = a.word_query(files) else { return }
+    let orig = files.view(a.active)
+    let last: u64 = 0
+    for c in a.tabs[a.active].doc.carets { last = std.num.max(last, c.hi()) }
+    let main = a.tabs[a.active].doc.main()
+    let from = if main.hi() >= last { main.hi() } else { main.hi() }
+    let out: Vec<lancet.search.Hit> = []
+    q.scan(a.tabs[a.active].doc.buf, orig, from, std.num.min(from + SCAN_STEP * 4, a.tabs[a.active].doc.buf.len()), 1, mut out)
+    if out.is_empty() { q.scan(a.tabs[a.active].doc.buf, orig, 0, std.num.min(from, SCAN_STEP * 4), 1, mut out) }
+    if out.is_empty() { return }
+    let next = a.tabs[a.active].doc.carets.clone()
+    next.push(lancet.doc.Caret { anchor: out[0].from, head: out[0].to })
+    a.tabs[a.active].doc.set_carets(move next)
+    a.reveal(files)
+}
+
+fn App.add_all(mut a: App, files: Files) {
+    let _ = a.word_query(files)
+    let .Some(q) = a.word_query(files) else { return }
+    let out: Vec<lancet.search.Hit> = []
+    q.scan(a.tabs[a.active].doc.buf, files.view(a.active), 0, a.tabs[a.active].doc.buf.len(), 100_000, mut out)
+    if out.is_empty() { return }
+    a.tabs[a.active].doc.set_carets([lancet.doc.Caret { anchor: h.from, head: h.to } for h in out])
+}
+
+fn App.show_palette(mut a: App, files: Files, mode: Mode) {
+    a.palette = Palette { open: true, mode, field: lancet.doc.Doc.new([]) }
+    a.focus = .Palette
+    match mode {
+        .Files => a.effects.push(.Walk)
+        .Themes => a.effects.push(.Themes)
+        .Commands => for b in a.bindings { a.palette.items.push(b.title.clone()) }
+        .Line => ()
+    }
+    a.refilter(files)
+}
+
+pub fn App.set_items(mut a: App, files: Files, move items: Vec<str>) {
+    a.palette.items = move items
+    a.refilter(files)
+}
+
+fn App.refilter(mut a: App, files: Files) {
+    let q = field_text(a.palette.field)
+    a.palette.pick = 0
+    a.palette.shown.clear()
+    if a.palette.mode is .Line {
+        let n = std.num.parse_u64(q.trim()) ?? 0
+        if n > 0 && !a.tabs.is_empty() {
+            let orig = files.view(a.active)
+            let at = a.tabs[a.active].doc.buf.line_start(orig, std.num.min(n, a.tabs[a.active].doc.buf.lines()) - 1)
+            a.tabs[a.active].doc.set_carets([lancet.doc.Caret.at(at)])
+            a.reveal(files)
+        }
+        return
+    }
+    if q.is_empty() {
+        for i in 0..std.num.min(a.palette.items.len(), 200) { a.palette.shown.push(i) }
+        return
+    }
+    let m = fuzzy.Matcher.new(.Smart)
+    for r in m.rank_lines(q, a.palette.items.view_of(), 200, .Fuzzy) { a.palette.shown.push(r.index) }
+}
+
+fn App.accept(mut a: App, files: Files) {
+    let mode = a.palette.mode
+    a.palette.open = false
+    a.focus = .Text
+    if a.palette.pick >= a.palette.shown.len() { return }
+    let i = a.palette.shown[a.palette.pick]
+    match mode {
+        .Files => a.effects.push(.Open { path: std.path.join(a.root, a.palette.items[i]) })
+        .Commands => a.run(files, a.bindings[i].run)
+        .Themes => a.effects.push(.Theme { name: a.palette.items[i].clone() })
+        .Line => ()
+    }
+}
+
+pub fn App.fill_tree(mut a: App, path: str, move found: Vec<Node>) {
+    let at: u64 = 0
+    let depth: u64 = 0
+    if path != a.root {
+        let .Some(k) = a.tree.view_of().find_index({ n => n.path == path }) else { return }
+        a.tree[k].open = true
+        at = k + 1
+        depth = a.tree[k].depth + 1
+    } else {
+        a.tree.clear()
+    }
+    let tail: Vec<Node> = []
+    while a.tree.len() > at { if a.tree.try_pop() is .Some(n) { tail.push(move n) } }
+    for n in move found { a.tree.push(Node { depth, ..n }) }
+    while tail.try_pop() is .Some(n) { a.tree.push(move n) }
+}
+
+fn App.click_tree(mut a: App, y: f32) {
+    let k = ((y - TABS_H + a.tree_scroll) / ROW_H).to_u64()
+    if y < TABS_H || k >= a.tree.len() { return }
+    if !a.tree[k].dir { a.effects.push(.Open { path: a.tree[k].path.clone() }); return }
+    if !a.tree[k].open { a.effects.push(.List { path: a.tree[k].path.clone() }); return }
+    a.tree[k].open = false
+    let end = k + 1
+    while end < a.tree.len() && a.tree[end].depth > a.tree[k].depth { end += 1 }
+    let keep: Vec<Node> = []
+    let i: u64 = 0
+    for n in std.mem.take(mut a.tree) {
+        if i <= k || i >= end { keep.push(n.clone()) }
+        i += 1
+    }
+    a.tree = move keep
+}
+
+pub fn App.offset_at(a: App, files: Files, x: f32, y: f32) -> u64 {
+    let f = a.frame()
+    let t = a.tabs[a.active].scroll + ((y - f.text.y) / a.line_h()).to_f64()
+    let line = std.num.min(std.num.max(t, 0.0).to_u64(), a.tabs[a.active].doc.buf.lines() - 1)
+    let px = x - f.text.x - f.gutter + a.tabs[a.active].scroll_x
+    let col = std.num.max(px / a.cell, 0.0)
+    a.tabs[a.active].doc.at_col(files.view(a.active), line, std.f32.floor(col).to_u64())
+}
+
+fn App.unit_at(a: App, files: Files, at: u64, unit: Unit) -> lancet.doc.Caret {
+    let orig = files.view(a.active)
+    match unit {
+        .Char => lancet.doc.Caret.at(at)
+        .Word => a.tabs[a.active].doc.word_at(orig, at)
+        .Line => {
+            let line = a.tabs[a.active].doc.buf.line_of(orig, at)
+            lancet.doc.Caret { anchor: a.tabs[a.active].doc.buf.line_start(orig, line), head: a.tabs[a.active].doc.buf.line_start(orig, line + 1) }
+        }
+    }
+}
+
+fn App.press(mut a: App, files: Files, x: f32, y: f32, clicks: u64, mods: ui.Mods) {
+    let f = a.frame()
+    a.blink = 0
+    if a.palette.open {
+        if !inside(f.popup, x, y) { a.palette.open = false; a.focus = .Text; return }
+        if y > f.popup.y + 44.0 {
+            let first = a.palette.pick.saturating_sub(POPUP_ROWS - 1)
+            a.palette.pick = first + ((y - f.popup.y - 44.0) / ROW_H).to_u64()
+            a.accept(files)
+        }
+        return
+    }
+    if inside(f.side, x, y) {
+        if x > f.side.w - 5.0 { a.drag = .Side } else { a.click_tree(y) }
+        return
+    }
+    if inside(f.tabs, x, y) {
+        let k = ((x - f.tabs.x) / a.tab_w()).to_u64()
+        if k >= a.tabs.len() { if clicks == 2 { a.effects.push(.Open { path: "" }) }; return }
+        if x > f.tabs.x + (k + 1).to_f32() * a.tab_w() - 26.0 { a.effects.push(.Close { ix: k }) } else { a.select_tab(files, k) }
+        return
+    }
+    if inside(f.find, x, y) { a.press_find(files, x - f.find.x, y - f.find.y); return }
+    if a.tabs.is_empty() || !inside(f.text, x, y) { return }
+    a.focus = .Text
+    if x > f.text.x + f.text.w - BAR_W {
+        let (top, size) = a.thumb()
+        let grab = if y >= top && y < top + size { y - top } else { size / 2.0 }
+        a.drag = .Bar { grab }
+        a.drag_bar(y, grab)
+        return
+    }
+    let unit: Unit = if x < f.text.x + f.gutter - 8.0 || clicks >= 3 { .Line } else if clicks == 2 { .Word } else { .Char }
+    let at = a.offset_at(files, x + a.cell * (if unit is .Char { 0.5 } else { 0.0 }), y)
+    let c = a.unit_at(files, at, unit)
+    if mods.shift {
+        let main = a.tabs[a.active].doc.main()
+        c = lancet.doc.Caret { anchor: main.anchor, head: at }
+        a.tabs[a.active].doc.set_carets([c])
+    } else if mods.opt {
+        let next = a.tabs[a.active].doc.carets.clone()
+        next.push(c)
+        a.tabs[a.active].doc.set_carets(move next)
+    } else {
+        a.tabs[a.active].doc.set_carets([c])
+    }
+    a.drag = .Select { unit, base: if mods.shift { lancet.doc.Caret.at(c.anchor) } else { c } }
+}
+
+pub fn App.tab_w(a: App) -> f32 { std.num.min(TAB_W, (a.w - a.frame_side()) / std.num.max(a.tabs.len(), 1).to_f32()) }
+fn App.frame_side(a: App) -> f32 { if a.side_on { a.side_w } else { 0.0 } }
+
+pub fn App.thumb(a: App) -> (f32, f32) {
+    let f = a.frame()
+    let rows = a.rows().to_f64()
+    let total = a.tabs[a.active].doc.buf.lines().to_f64() + rows - 1.0
+    let size = std.num.max((f.text.h.to_f64() * rows / total).to_f32(), 28.0)
+    let last = std.num.max(total - rows, 1.0)
+    (f.text.y + ((f.text.h - size).to_f64() * a.tabs[a.active].scroll / last).to_f32(), size)
+}
+
+fn App.drag_bar(mut a: App, y: f32, grab: f32) {
+    let f = a.frame()
+    let (_, size) = a.thumb()
+    let part = std.num.max(std.num.min((y - grab - f.text.y) / std.num.max(f.text.h - size, 1.0), 1.0), 0.0)
+    a.scroll_to(part.to_f64() * (a.tabs[a.active].doc.buf.lines() - 1).to_f64())
+}
+
+fn App.press_find(mut a: App, files: Files, x: f32, y: f32) {
+    let spots = a.find_spots()
+    for s in spots {
+        if !inside(s.at, x, y) { continue }
+        match s.what {
+            .Query => a.focus = .Find
+            .With => a.focus = .Replace
+            .Fold => { a.find.fold = !a.find.fold; a.research(files, true) }
+            .Word => { a.find.word = !a.find.word; a.research(files, true) }
+            .Prev => a.step_hit(files, false)
+            .Next => a.step_hit(files, true)
+            .One => a.replace_hit(files)
+            .All => a.replace_hits(files)
+            .Shut => a.shut_find()
+        }
+        return
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Spot { Query, With, Fold, Word, Prev, Next, One, All, Shut }
+
+@derive(Copy)
+pub struct Place { pub what: Spot, pub at: ui.Rect }
+
+pub fn App.find_spots(a: App) -> Vec<Place> {
+    let w = std.num.min(std.num.max(a.w - a.frame_side() - 330.0, 120.0), 460.0)
+    let out: Vec<Place> = [
+        Place { what: .Query, at: box(10.0, 6.0, w, 26.0) }
+        Place { what: .Fold, at: box(w + 18.0, 6.0, 30.0, 26.0) }
+        Place { what: .Word, at: box(w + 50.0, 6.0, 30.0, 26.0) }
+        Place { what: .Prev, at: box(w + 86.0, 6.0, 26.0, 26.0) }
+        Place { what: .Next, at: box(w + 114.0, 6.0, 26.0, 26.0) }
+        Place { what: .Shut, at: box(a.w - a.frame_side() - 34.0, 6.0, 26.0, 26.0) }
+    ]
+    if a.find.replacing {
+        out.push(Place { what: .With, at: box(10.0, FIND_H + 2.0, w, 26.0) })
+        out.push(Place { what: .One, at: box(w + 18.0, FIND_H + 2.0, 74.0, 26.0) })
+        out.push(Place { what: .All, at: box(w + 98.0, FIND_H + 2.0, 84.0, 26.0) })
+    }
+    out
+}
+
+fn App.shut_find(mut a: App) {
+    a.find.open = false
+    a.find.phase = .Done
+    a.find.hits.clear()
+    a.find.head.clear()
+    a.focus = .Text
+}
+
+fn App.moved(mut a: App, files: Files, x: f32, y: f32) {
+    a.hover_x = x
+    a.hover_y = y
+    match a.drag {
+        .Idle => ()
+        .Side => a.side_w = std.num.max(std.num.min(x, a.w - 300.0), 140.0)
+        .Bar { grab } => a.drag_bar(y, grab)
+        .Select { unit, base } => {
+            if a.tabs.is_empty() { return }
+            let f = a.frame()
+            if y < f.text.y { a.scroll_to(a.tabs[a.active].scroll - 1.0) }
+            if y > f.text.y + f.text.h { a.scroll_to(a.tabs[a.active].scroll + 1.0) }
+            let at = a.offset_at(files, x + a.cell * 0.5, std.num.min(std.num.max(y, f.text.y), f.text.y + f.text.h - 1.0))
+            let c = a.unit_at(files, at, unit)
+            let next = if c.lo() < base.lo() { lancet.doc.Caret { anchor: base.hi(), head: c.lo() } } else { lancet.doc.Caret { anchor: base.lo(), head: std.num.max(c.hi(), base.hi()) } }
+            if unit is .Char { next = lancet.doc.Caret { anchor: base.anchor, head: at } }
+            let all = a.tabs[a.active].doc.carets.clone()
+            all[all.len() - 1] = next
+            a.tabs[a.active].doc.set_carets(move all)
+        }
+    }
+}
+
+fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, precise: bool) {
+    let f = a.frame()
+    let k: f32 = if precise { 1.0 } else { a.line_h() * 3.0 }
+    if a.palette.open { return }
+    if inside(f.side, x, y) {
+        let most = std.num.max(a.tree.len().to_f32() * ROW_H - f.side.h + TABS_H + 40.0, 0.0)
+        a.tree_scroll = std.num.max(std.num.min(a.tree_scroll + dy * k, most), 0.0)
+        return
+    }
+    if a.tabs.is_empty() { return }
+    if std.f32.abs(dy) >= std.f32.abs(dx) {
+        a.scroll_to(a.tabs[a.active].scroll + (dy * k / a.line_h()).to_f64())
+    } else {
+        a.tabs[a.active].scroll_x = std.num.max(a.tabs[a.active].scroll_x + dx * k, 0.0)
+    }
+}
+
+fn App.key(mut a: App, files: Files, key: ui.KeyIn, mods: ui.Mods) {
+    a.composing = ""
+    if key is .Escape {
+        if a.palette.open { a.palette.open = false; a.focus = .Text; return }
+        if a.focus is .Text && !a.tabs.is_empty() && a.tabs[a.active].doc.carets.len() > 1 {
+            a.tabs[a.active].doc.set_carets([a.tabs[a.active].doc.main()])
+            return
+        }
+        if a.find.open { a.shut_find(); return }
+        if !a.tabs.is_empty() { a.tabs[a.active].doc.set_carets([lancet.doc.Caret.at(a.tabs[a.active].doc.main().head)]) }
+        return
+    }
+    if a.focus is .Palette {
+        let n = a.palette.shown.len()
+        match key {
+            .Enter => { a.accept(files); return }
+            .Up => { if n > 0 { a.palette.pick = (a.palette.pick + n - 1) % n }; return }
+            .Down => { if n > 0 { a.palette.pick = (a.palette.pick + 1) % n }; return }
+            _ => ()
+        }
+    }
+    if a.focus is .Find | .Replace {
+        match key {
+            .Enter => {
+                if a.focus is .Replace { if mods.cmd { a.replace_hits(files) } else { a.replace_hit(files) } } else { a.step_hit(files, !mods.shift) }
+                return
+            }
+            .Tab => {
+                if a.find.replacing { a.focus = if a.focus is .Find { .Replace } else { .Find } }
+                return
+            }
+            .Up | .Down => return
+            _ => ()
+        }
+    }
+    if key is .Tab && mods.ctrl { a.run(files, if mods.shift { .PrevTab } else { .NextTab }); return }
+    if mods.cmd && !mods.shift && !mods.opt && key is .Char { ch } {
+        if ch >= '1' && ch <= '9' { a.select_tab(files, (ch - '1').to_u64()); return }
+    }
+    if lancet.keys.find(a.bindings, key, mods) is .Some(c) { a.run(files, c); return }
+    let extend = mods.shift
+    let page = std.num.max(a.rows(), 3) - 2
+    let what: Act = match key {
+        .Left => .Move { m: if mods.cmd { .LineStart } else if mods.opt { .WordLeft } else { .Left }, extend }
+        .Right => .Move { m: if mods.cmd { .LineEnd } else if mods.opt { .WordRight } else { .Right }, extend }
+        .Up => .Move { m: if mods.cmd { .DocStart } else { .Up }, extend }
+        .Down => .Move { m: if mods.cmd { .DocEnd } else { .Down }, extend }
+        .Home => .Move { m: if mods.cmd || mods.ctrl { .DocStart } else { .LineStart }, extend }
+        .End => .Move { m: if mods.cmd || mods.ctrl { .DocEnd } else { .LineEnd }, extend }
+        .PageUp => .Move { m: .PageUp(page), extend }
+        .PageDown => .Move { m: .PageDown(page), extend }
+        .Backspace => .Delete(if mods.cmd { .LineStart } else if mods.opt { .WordLeft } else { .Left })
+        .Delete => .Delete(if mods.cmd { .LineEnd } else if mods.opt { .WordRight } else { .Right })
+        .Enter => .Newline
+        .Tab => if mods.shift { .Outdent } else { .Tab }
+        .Space => .Type(" ")
+        .Char { ch } => {
+            if !mods.ctrl || mods.cmd { return }
+            match ch {
+                'a' => .Move { m: .LineStart, extend }
+                'e' => .Move { m: .LineEnd, extend }
+                'k' => .Delete(.LineEnd)
+                'd' => .Delete(.Right)
+                'h' => .Delete(.Left)
+                'f' => .Move { m: .Right, extend }
+                'b' => .Move { m: .Left, extend }
+                'n' => .Move { m: .Down, extend }
+                'p' => .Move { m: .Up, extend }
+                _ => return
+            }
+        }
+        _ => return
+    }
+    a.act(files, what)
+}
+
+pub fn update(mut a: App, files: Files, move m: Msg) {
+    match move m {
+        .Info(i) => {
+            if i.focused && !a.focused { a.effects.push(.CheckDisk) }
+            a.focused = i.focused
+            a.blink = 0
+            if i.w > 0.0 { a.w = i.w; a.h = i.h }
+        }
+        .Blink => a.blink += 1
+        .Close => a.effects.push(.Quit)
+        .Input(ev) => {
+            if ev.rect.w > 0.0 { a.w = ev.rect.w; a.h = ev.rect.h }
+            match ev.kind {
+                .Down { button, clicks } => if button is .Left { a.press(files, ev.x, ev.y, clicks.to_u64(), ev.mods) }
+                .Move => a.moved(files, ev.x, ev.y)
+                .Up { .. } | .Cancel => a.drag = .Idle
+                .Wheel { dx, dy, precise } => a.wheel(ev.x, ev.y, dx, dy, precise)
+                .Key { key, .. } => a.key(files, key, ev.mods)
+                .Text { text } => { a.composing = ""; a.act(files, .Type(text)) }
+                .Composing { text, .. } => { a.composing = text.clone(); a.blink = 0 }
+                _ => ()
+            }
+        }
+    }
+    if !a.tabs.is_empty() { let _ = a.step(files) }
+}
+
+fn Tab.reach(mut t: Tab, orig: [u8], line: u64) { t.hl.reach(t.doc.buf, orig, line) }
+
+pub fn App.step(mut a: App, files: Files) -> bool {
+    if a.tabs.is_empty() { return false }
+    let more = a.scan(files)
+    let bottom = a.tabs[a.active].scroll.to_u64() + a.rows() + 1
+    let t = a.active
+    a.tabs[t].reach(files.view(t), bottom)
+    more || a.tabs[t].hl.pending
+}
