@@ -1,0 +1,21 @@
+namespace lancet.keys
+
+test "shortcuts work on a Russian layout and with shifted punctuation" {
+    let b = defaults()
+    assert find(b, .Char { ch: 0x44B }, ui.Mods { cmd: true }) == .Some(.Save)
+    assert find(b, .Char { ch: 's' }, ui.Mods { cmd: true }) == .Some(.Save)
+    assert find(b, .Char { ch: '}' }, ui.Mods { cmd: true, shift: true }) == .Some(.NextTab)
+    assert find(b, .Char { ch: 's' }, ui.Mods {}).is_none()
+}
+
+test "every default shortcut is its own" {
+    let b = defaults()
+    for x in b { if !x.keys.is_empty() { assert find(b, x.key, x.mods) == .Some(x.run) } }
+}
+
+test "keybindings.json adds and removes shortcuts" {
+    let b = defaults()
+    merge_user(mut b, std.json.Value.parse("[{\"key\":\"ctrl+shift+x\",\"command\":\"editor.action.deleteLines\"},{\"key\":\"cmd+d\",\"command\":\"-editor.action.addSelectionToNextFindMatch\"}]")?)
+    assert find(b, .Char { ch: 'x' }, ui.Mods { ctrl: true, shift: true }) == .Some(.DeleteLine)
+    assert find(b, .Char { ch: 'd' }, ui.Mods { cmd: true }).is_none()
+}

@@ -709,9 +709,9 @@ pub fn Doc.paste(mut d: Doc, orig: [u8], text: [u8]) {
     d.commit(orig, p.e, p.carets.clone(), .Other)
 }
 
-pub fn Doc.replace_all(mut d: Doc, orig: [u8], hits: Vec<(u64, u64)>, with: [u8]) {
+pub fn Doc.replace_all(mut d: Doc, orig: [u8], hits: Vec<lancet.search.Hit>, with: [u8]) {
     let e = lancet.text.Edits {}
-    for (from, to) in hits { e.add(from, to, with) }
+    for h in hits { e.add(h.from, h.to, with) }
     let at = moved_one(e, d.main().head)
     d.commit(orig, e, [Caret.at(at)], .Other)
 }

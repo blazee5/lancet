@@ -1,0 +1,166 @@
+namespace lancet.keys
+
+@derive(Copy, Eq)
+pub enum Command {
+    New, Open, OpenFolder, Save, SaveAs, CloseTab, NextTab, PrevTab, Quit
+    Undo, Redo, Cut, Copy, Paste, SelectAll, SelectLine, AddNext, AddAll, CaretUp, CaretDown
+    Find, Replace, FindNext, FindPrev, Files, Commands, GoToLine, Theme
+    Comment, Indent, Outdent, LineUp, LineDown, CopyUp, CopyDown, DeleteLine, LineBelow
+    Sidebar, ZoomIn, ZoomOut, ZoomReset
+}
+
+pub struct Binding { pub id: str, pub title: str, pub keys: str, pub run: Command, pub key: ui.KeyIn, pub mods: ui.Mods }
+
+const RU: str = "йцукенгшщзхъфывапролджэячсмитьбю"
+const EN: str = "qwertyuiop[]asdfghjkl;'zxcvbnm,."
+
+pub fn plain(key: ui.KeyIn) -> ui.KeyIn {
+    let .Char { ch } = key else { return key }
+    let c = if ch >= 0x41 && ch <= 0x5A || ch >= 0x410 && ch <= 0x42F { ch + 32 } else { ch }
+    let k: u64 = 0
+    for r in RU.chars() {
+        if r == c { return .Char { ch: EN.byte(k).to_u32() } }
+        k += 1
+    }
+    match c {
+        '{' => .Char { ch: '[' }
+        '}' => .Char { ch: ']' }
+        '?' => .Char { ch: '/' }
+        '+' => .Char { ch: '=' }
+        '_' => .Char { ch: '-' }
+        _ => .Char { ch: c }
+    }
+}
+
+pub fn parse(keys: str) -> Option<(ui.KeyIn, ui.Mods)> {
+    let mods = ui.Mods {}
+    let key: Option<ui.KeyIn> = .None
+    for part in keys.split("+") {
+        match part {
+            "cmd" | "meta" => mods.cmd = true
+            "shift" => mods.shift = true
+            "alt" | "option" => mods.opt = true
+            "ctrl" => mods.ctrl = true
+            "up" => key = .Some(.Up)
+            "down" => key = .Some(.Down)
+            "left" => key = .Some(.Left)
+            "right" => key = .Some(.Right)
+            "enter" => key = .Some(.Enter)
+            "tab" => key = .Some(.Tab)
+            "escape" => key = .Some(.Escape)
+            "backspace" => key = .Some(.Backspace)
+            "delete" => key = .Some(.Delete)
+            "space" => key = .Some(.Space)
+            _ => {
+                if part.len() == 1 { key = .Some(plain(.Char { ch: part.byte(0).to_u32() })) } else if part.len() > 1 && part.byte(0) == 'f' {
+                    let n = std.num.parse_u64(part[1..part.len()]) ?? 0
+                    if n > 0 && n < 25 { key = .Some(.F { n: n.to_u8() }) }
+                }
+            }
+        }
+    }
+    if key is .Some(k) { .Some((k, mods)) } else { .None }
+}
+
+fn put(mut out: Vec<Binding>, id: str, title: str, keys: str, run: Command) {
+    let (key, mods) = parse(keys) ?? (ui.KeyIn.F { n: 0 }, ui.Mods {})
+    out.push(Binding { id: id.clone(), title: title.clone(), keys: keys.clone(), run, key, mods })
+}
+
+pub fn defaults() -> Vec<Binding> {
+    let b: Vec<Binding> = []
+    put(mut b, "workbench.action.files.newUntitledFile", "File: New File", "cmd+n", .New)
+    put(mut b, "workbench.action.files.openFile", "File: Open File", "cmd+o", .Open)
+    put(mut b, "workbench.action.files.openFolder", "File: Open Folder", "cmd+shift+o", .OpenFolder)
+    put(mut b, "workbench.action.files.save", "File: Save", "cmd+s", .Save)
+    put(mut b, "workbench.action.files.saveAs", "File: Save As", "cmd+shift+s", .SaveAs)
+    put(mut b, "workbench.action.closeActiveEditor", "View: Close Tab", "cmd+w", .CloseTab)
+    put(mut b, "workbench.action.nextEditor", "View: Next Tab", "cmd+shift+]", .NextTab)
+    put(mut b, "workbench.action.previousEditor", "View: Previous Tab", "cmd+shift+[", .PrevTab)
+    put(mut b, "workbench.action.quit", "Quit", "cmd+q", .Quit)
+    put(mut b, "undo", "Edit: Undo", "cmd+z", .Undo)
+    put(mut b, "redo", "Edit: Redo", "cmd+shift+z", .Redo)
+    put(mut b, "editor.action.clipboardCutAction", "Edit: Cut", "cmd+x", .Cut)
+    put(mut b, "editor.action.clipboardCopyAction", "Edit: Copy", "cmd+c", .Copy)
+    put(mut b, "editor.action.clipboardPasteAction", "Edit: Paste", "cmd+v", .Paste)
+    put(mut b, "editor.action.selectAll", "Selection: Select All", "cmd+a", .SelectAll)
+    put(mut b, "expandLineSelection", "Selection: Select Line", "cmd+l", .SelectLine)
+    put(mut b, "editor.action.addSelectionToNextFindMatch", "Selection: Add Next Occurrence", "cmd+d", .AddNext)
+    put(mut b, "editor.action.selectHighlights", "Selection: Select All Occurrences", "cmd+shift+l", .AddAll)
+    put(mut b, "editor.action.insertCursorAbove", "Selection: Add Cursor Above", "cmd+alt+up", .CaretUp)
+    put(mut b, "editor.action.insertCursorBelow", "Selection: Add Cursor Below", "cmd+alt+down", .CaretDown)
+    put(mut b, "actions.find", "Edit: Find", "cmd+f", .Find)
+    put(mut b, "editor.action.startFindReplaceAction", "Edit: Replace", "cmd+alt+f", .Replace)
+    put(mut b, "editor.action.nextMatchFindAction", "Edit: Find Next", "cmd+g", .FindNext)
+    put(mut b, "editor.action.previousMatchFindAction", "Edit: Find Previous", "cmd+shift+g", .FindPrev)
+    put(mut b, "workbench.action.quickOpen", "Go: Go to File", "cmd+p", .Files)
+    put(mut b, "workbench.action.showCommands", "View: Command Palette", "cmd+shift+p", .Commands)
+    put(mut b, "workbench.action.gotoLine", "Go: Go to Line", "ctrl+g", .GoToLine)
+    put(mut b, "workbench.action.selectTheme", "Preferences: Color Theme", "", .Theme)
+    put(mut b, "editor.action.commentLine", "Edit: Toggle Line Comment", "cmd+/", .Comment)
+    put(mut b, "editor.action.indentLines", "Edit: Indent Lines", "cmd+]", .Indent)
+    put(mut b, "editor.action.outdentLines", "Edit: Outdent Lines", "cmd+[", .Outdent)
+    put(mut b, "editor.action.moveLinesUpAction", "Edit: Move Line Up", "alt+up", .LineUp)
+    put(mut b, "editor.action.moveLinesDownAction", "Edit: Move Line Down", "alt+down", .LineDown)
+    put(mut b, "editor.action.copyLinesUpAction", "Edit: Copy Line Up", "shift+alt+up", .CopyUp)
+    put(mut b, "editor.action.copyLinesDownAction", "Edit: Copy Line Down", "shift+alt+down", .CopyDown)
+    put(mut b, "editor.action.deleteLines", "Edit: Delete Line", "cmd+shift+k", .DeleteLine)
+    put(mut b, "editor.action.insertLineAfter", "Edit: Insert Line Below", "cmd+enter", .LineBelow)
+    put(mut b, "workbench.action.toggleSidebarVisibility", "View: Toggle Sidebar", "cmd+b", .Sidebar)
+    put(mut b, "workbench.action.zoomIn", "View: Zoom In", "cmd+=", .ZoomIn)
+    put(mut b, "workbench.action.zoomOut", "View: Zoom Out", "cmd+-", .ZoomOut)
+    put(mut b, "workbench.action.zoomReset", "View: Reset Zoom", "cmd+0", .ZoomReset)
+    b
+}
+
+pub fn find(bindings: Vec<Binding>, key: ui.KeyIn, mods: ui.Mods) -> Option<Command> {
+    let k = plain(key)
+    for i in 0..bindings.len() {
+        let b = bindings[bindings.len() - 1 - i]
+        if b.key == k && b.mods == mods && !b.keys.is_empty() { return .Some(b.run) }
+    }
+    .None
+}
+
+pub fn merge_user(mut bindings: Vec<Binding>, json: std.json.Value) {
+    for i in 0..json.len() {
+        let .Some(entry) = json.at_view(i) else { continue }
+        let keys = if entry.get_view("key") is .Some(k) { k.as_str() ?? "" } else { "" }
+        let id = if entry.get_view("command") is .Some(c) { c.as_str() ?? "" } else { "" }
+        let off = id.starts_with("-")
+        if off { id = id[1..id.len()].clone() }
+        let .Some((key, mods)) = parse(keys) else { continue }
+        for n in 0..bindings.len() {
+            if bindings[n].id != id { continue }
+            if off {
+                if bindings[n].key == key && bindings[n].mods == mods { bindings[n].keys = "" }
+            } else {
+                let b = bindings[n].clone()
+                bindings.push(Binding { keys: keys.clone(), key, mods, ..b })
+            }
+            break
+        }
+    }
+}
+
+pub fn label(keys: str) -> str {
+    let out = ""
+    for part in keys.split("+") {
+        match part {
+            "cmd" => out.push("⌘")
+            "shift" => out.push("⇧")
+            "alt" => out.push("⌥")
+            "ctrl" => out.push("⌃")
+            "up" => out.push("↑")
+            "down" => out.push("↓")
+            "enter" => out.push("↩")
+            _ => {
+                for i in 0..part.len() {
+                    let b = part.byte(i)
+                    std.text.push_scalar(mut out, (if b >= 'a' && b <= 'z' { b - 32 } else { b }).to_u32())
+                }
+            }
+        }
+    }
+    out
+}
