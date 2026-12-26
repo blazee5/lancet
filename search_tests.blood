@@ -1,0 +1,50 @@
+namespace lancet.search
+
+fn all(text: str, needle: str, fold: bool, word: bool) -> Vec<u64> {
+    let orig = std.bytes.of_str(text)
+    let b = lancet.text.Buffer.new(orig)
+    let out: Vec<Hit> = []
+    Query.new(needle, fold, word).scan(b, orig, 0, b.len(), 1000, mut out)
+    [h.from for h in out]
+}
+
+test "matches do not overlap and respect case and words" {
+    assert all("aaaa", "aa", false, false) == [0, 2]
+    assert all("Foo foo FOO", "foo", false, false) == [4]
+    assert all("Foo foo FOO", "foo", true, false) == [0, 4, 8]
+    assert all("foo food xfoo foo_ foo", "foo", false, true) == [0, 19]
+    assert all("Привет ПРИВЕТ привет", "привет", true, false) == [0, 13, 26]
+    assert all("abc", "", true, false).is_empty()
+}
+
+test "search over many small pieces equals search over flat text" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let orig = std.bytes.of_str("abcabcabAbc")
+    let b = lancet.text.Buffer.new(orig)
+    for _ in 0..80 {
+        let at = r.below(b.len() + 1)
+        let e = lancet.text.Edits {}
+        e.add(at, at, ["a", "b", "ab", "bc", "c", "B"][r.below(6)])
+        let _ = b.edit(orig, e)
+    }
+    let flat: Vec<u8> = []
+    b.read(orig, 0, b.len(), mut flat)
+    let whole = lancet.text.Buffer.new(flat)
+    for needle in ["a", "ab", "abc", "bcab", "abcabc"] {
+        for fold in [false, true] {
+            let q = Query.new(needle, fold, false)
+            let got: Vec<Hit> = []
+            let want: Vec<Hit> = []
+            q.scan(b, orig, 0, b.len(), 1000, mut got)
+            q.scan(whole, flat, 0, flat.len(), 1000, mut want)
+            assert got == want
+            let parts: Vec<Hit> = []
+            let at: u64 = 0
+            while at < b.len() {
+                q.scan(b, orig, at, std.num.min(at + 7, b.len()), 1000, mut parts)
+                at += 7
+            }
+            assert parts == want
+        }
+    }
+}

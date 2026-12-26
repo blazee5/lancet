@@ -145,16 +145,19 @@ pub fn Buffer.byte(b: Buffer, orig: [u8], at: u64) -> u8 {
     b.source(orig, p.src)[p.start + (at - b.start_of(i))]
 }
 
+pub fn Buffer.chunk(b: Buffer, orig: [u8], at: u64) -> [u8] from { b, orig } {
+    let i = b.locate(at)
+    let p = b.pieces[i]
+    b.source(orig, p.src)[p.start + (at - b.start_of(i))..p.start + p.len]
+}
+
 pub fn Buffer.for_chunks(b: Buffer, orig: [u8], from: u64, to: u64, f: (u64, [u8]) -> bool from {}) {
-    let i = b.locate(from)
     let at = from
-    while at < to && i < b.pieces.len() {
-        let p = b.pieces[i]
-        let base = b.start_of(i)
-        let end = std.num.min(b.ends[i], to)
-        if !f(at, b.source(orig, p.src)[p.start + (at - base)..p.start + (end - base)]) { return }
-        at = end
-        i += 1
+    while at < to {
+        let c = b.chunk(orig, at)
+        let n = std.num.min(c.len(), to - at)
+        if !f(at, c[0..n]) { return }
+        at += n
     }
 }
 

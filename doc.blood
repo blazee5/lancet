@@ -29,6 +29,7 @@ pub struct Doc {
     pub indent: Indent
     pub tab: u64
     pub version: u64
+    pub low: u64
     priv undos: Vec<Group>
     priv redos: Vec<Group>
     priv open: bool
@@ -55,7 +56,7 @@ pub fn Doc.new(orig: [u8]) -> Doc {
     let nl = std.bytes.find_byte(head, 0, head.len(), '\n')
     Doc {
         buf: lancet.text.Buffer.new(orig), carets: [Caret.at(0)], crlf: nl > 0 && nl < head.len() && head[nl - 1] == '\r'
-        indent: guess_indent(head), tab: 4, version: 0
+        indent: guess_indent(head), tab: 4, version: 0, low: std.u64.MAX
         undos: [], redos: [], open: false, last_space: false, next_id: 1, saved: 0
     }
 }
@@ -90,6 +91,7 @@ fn Doc.commit(mut d: Doc, orig: [u8], e: lancet.text.Edits, move after: Vec<Care
         return
     }
     let before = d.carets.clone()
+    d.low = std.num.min(d.low, e.cuts[0].from)
     let undo = d.buf.edit(orig, e)
     d.carets = move after
     d.normalize()
@@ -109,7 +111,7 @@ fn Doc.commit(mut d: Doc, orig: [u8], e: lancet.text.Edits, move after: Vec<Care
 pub fn Doc.undo(mut d: Doc, orig: [u8]) -> bool {
     let .Some(g) = d.undos.try_pop() else { return false }
     let back: Vec<lancet.text.Change> = []
-    for k in 0..g.changes.len() { back.push(d.buf.apply(orig, g.changes[g.changes.len() - 1 - k])) }
+    d.replay(orig, g.changes, mut back)
     d.carets = g.before.clone()
     d.redos.push(Group { id: g.id, kind: g.kind, changes: move back, before: g.before.clone(), after: g.after.clone() })
     d.version += 1
@@ -120,12 +122,20 @@ pub fn Doc.undo(mut d: Doc, orig: [u8]) -> bool {
 pub fn Doc.redo(mut d: Doc, orig: [u8]) -> bool {
     let .Some(g) = d.redos.try_pop() else { return false }
     let back: Vec<lancet.text.Change> = []
-    for k in 0..g.changes.len() { back.push(d.buf.apply(orig, g.changes[g.changes.len() - 1 - k])) }
+    d.replay(orig, g.changes, mut back)
     d.carets = g.after.clone()
     d.undos.push(Group { id: g.id, kind: g.kind, changes: move back, before: g.before.clone(), after: g.after.clone() })
     d.version += 1
     d.open = false
     true
+}
+
+fn Doc.replay(mut d: Doc, orig: [u8], changes: Vec<lancet.text.Change>, mut back: Vec<lancet.text.Change>) {
+    for k in 0..changes.len() {
+        let c = changes[changes.len() - 1 - k]
+        d.low = std.num.min(d.low, c.spans[0].at)
+        back.push(d.buf.apply(orig, c))
+    }
 }
 
 fn Doc.normalize(mut d: Doc) {
