@@ -1,4 +1,5 @@
 .blood/
 *.o
 /lancet
+lancet-live.png
 /build/
