@@ -1,0 +1,707 @@
+namespace lancet.doc
+
+pub const NO_GOAL: u64 = std.u64.MAX
+pub const LONG_LINE: u64 = 262_144
+
+@derive(Copy, Eq)
+pub struct Caret { pub anchor: u64, pub head: u64, pub goal: u64 = NO_GOAL }
+
+pub fn Caret.at(offset: u64) -> Caret { Caret { anchor: offset, head: offset } }
+pub fn Caret.lo(c: Caret) -> u64 { std.num.min(c.anchor, c.head) }
+pub fn Caret.hi(c: Caret) -> u64 { std.num.max(c.anchor, c.head) }
+pub fn Caret.is_empty(c: Caret) -> bool { c.anchor == c.head }
+
+@derive(Copy, Eq)
+pub enum Motion { Left, Right, Up, Down, WordLeft, WordRight, LineStart, LineEnd, DocStart, DocEnd, PageUp(u64), PageDown(u64) }
+
+@derive(Copy, Eq)
+pub enum Kind { Typing, Deleting, Other }
+
+struct Group { id: u64, kind: Kind, changes: Vec<lancet.text.Change>, before: Vec<Caret>, after: Vec<Caret> }
+
+@derive(Copy, Eq)
+pub enum Indent { Tabs, Spaces(u64) }
+
+pub struct Doc {
+    pub buf: lancet.text.Buffer
+    pub carets: Vec<Caret>
+    pub crlf: bool
+    pub indent: Indent
+    pub tab: u64
+    pub version: u64
+    priv undos: Vec<Group>
+    priv redos: Vec<Group>
+    priv open: bool
+    priv last_space: bool
+    priv next_id: u64
+    priv saved: u64
+}
+
+struct Plan { e: lancet.text.Edits = lancet.text.Edits {}, carets: Vec<Caret> = [], grown: u64 = 0, shrunk: u64 = 0, last: u64 = 0 }
+
+fn Plan.put(mut p: Plan, from: u64, to: u64, text: [u8], anchor: u64, head: u64) {
+    let lo = std.num.max(from, p.last)
+    let hi = std.num.max(to, lo)
+    let base = lo + p.grown - p.shrunk
+    p.carets.push(Caret { anchor: base + anchor, head: base + head })
+    if hi > lo || text.len() > 0 { p.e.add(lo, hi, text) }
+    p.grown += text.len()
+    p.shrunk += hi - lo
+    p.last = hi
+}
+
+pub fn Doc.new(orig: [u8]) -> Doc {
+    let head = orig[0..std.num.min(orig.len(), 65_536)]
+    let nl = std.bytes.find_byte(head, 0, head.len(), '\n')
+    Doc {
+        buf: lancet.text.Buffer.new(orig), carets: [Caret.at(0)], crlf: nl > 0 && nl < head.len() && head[nl - 1] == '\r'
+        indent: guess_indent(head), tab: 4, version: 0
+        undos: [], redos: [], open: false, last_space: false, next_id: 1, saved: 0
+    }
+}
+
+fn guess_indent(head: [u8]) -> Indent {
+    let at: u64 = 0
+    let best: u64 = 0
+    while at < head.len() {
+        if head[at] == '\t' { return .Tabs }
+        let n = at
+        while n < head.len() && head[n] == ' ' { n += 1 }
+        let depth = n - at
+        if n < head.len() && depth >= 2 && head[n] != '\n' && head[n] != '\r' && head[n] != '*' && (best == 0 || depth < best) { best = depth }
+        at = std.bytes.find_byte(head, n, head.len(), '\n') + 1
+    }
+    .Spaces(if best == 0 || best > 8 { 4 } else { best })
+}
+
+pub fn Doc.is_dirty(d: Doc) -> bool { d.top() != d.saved }
+
+pub fn Doc.mark_saved(mut d: Doc) {
+    d.saved = d.top()
+    d.open = false
+}
+
+fn Doc.top(d: Doc) -> u64 { if d.undos.is_empty() { 0 } else { d.undos[d.undos.len() - 1].id } }
+
+fn Doc.commit(mut d: Doc, orig: [u8], e: lancet.text.Edits, move after: Vec<Caret>, kind: Kind) {
+    if e.cuts.is_empty() {
+        d.carets = move after
+        d.normalize()
+        return
+    }
+    let before = d.carets.clone()
+    let undo = d.buf.edit(orig, e)
+    d.carets = move after
+    d.normalize()
+    d.version += 1
+    d.redos.clear()
+    let n = d.undos.len()
+    if d.open && n > 0 && !(kind is .Other) && d.undos[n - 1].kind == kind {
+        d.undos[n - 1].changes.push(move undo)
+        d.undos[n - 1].after = d.carets.clone()
+        return
+    }
+    d.undos.push(Group { id: d.next_id, kind, changes: [move undo], before: move before, after: d.carets.clone() })
+    d.next_id += 1
+    d.open = true
+}
+
+pub fn Doc.undo(mut d: Doc, orig: [u8]) -> bool {
+    let .Some(g) = d.undos.try_pop() else { return false }
+    let back: Vec<lancet.text.Change> = []
+    for k in 0..g.changes.len() { back.push(d.buf.apply(orig, g.changes[g.changes.len() - 1 - k])) }
+    d.carets = g.before.clone()
+    d.redos.push(Group { id: g.id, kind: g.kind, changes: move back, before: g.before.clone(), after: g.after.clone() })
+    d.version += 1
+    d.open = false
+    true
+}
+
+pub fn Doc.redo(mut d: Doc, orig: [u8]) -> bool {
+    let .Some(g) = d.redos.try_pop() else { return false }
+    let back: Vec<lancet.text.Change> = []
+    for k in 0..g.changes.len() { back.push(d.buf.apply(orig, g.changes[g.changes.len() - 1 - k])) }
+    d.carets = g.after.clone()
+    d.undos.push(Group { id: g.id, kind: g.kind, changes: move back, before: g.before.clone(), after: g.after.clone() })
+    d.version += 1
+    d.open = false
+    true
+}
+
+fn Doc.normalize(mut d: Doc) {
+    let main = d.carets[d.carets.len() - 1]
+    d.carets.sort_by { a, b => a.lo().cmp(b.lo()) }
+    let out: Vec<Caret> = []
+    let main_at: u64 = 0
+    for c in d.carets {
+        let n = out.len()
+        if n > 0 {
+            let last = out[n - 1]
+            if c.lo() < last.hi() || c.lo() == last.hi() && (c.is_empty() || last.is_empty()) {
+                let hi = std.num.max(last.hi(), c.hi())
+                let forward = if last.is_empty() { c.head >= c.anchor } else { last.head >= last.anchor }
+                out[n - 1] = if forward { Caret { anchor: last.lo(), head: hi } } else { Caret { anchor: hi, head: last.lo() } }
+                if last.lo() == hi { out[n - 1] = last }
+                if c == main { main_at = n - 1 }
+                continue
+            }
+        }
+        if c == main { main_at = n }
+        out.push(c)
+    }
+    out.swap(main_at, out.len() - 1)
+    d.carets = move out
+}
+
+pub fn Doc.main(d: Doc) -> Caret { d.carets[d.carets.len() - 1] }
+
+fn Doc.sorted(d: Doc) -> Vec<Caret> {
+    let out = d.carets.clone()
+    out.sort_by { a, b => a.lo().cmp(b.lo()) }
+    out
+}
+
+pub fn Doc.set_carets(mut d: Doc, move carets: Vec<Caret>) {
+    d.carets = move carets
+    d.normalize()
+    d.open = false
+}
+
+pub fn cells(line: [u8], tab: u64, f: (u64, u64, u64, u64) -> bool) {
+    let at: u64 = 0
+    let col: u64 = 0
+    while at < line.len() {
+        let len: u64 = 1
+        let width: u64 = 1
+        if line[at] == '\t' {
+            width = tab - col % tab
+        } else if line[at] >= 0x80u8 || at + 1 < line.len() && line[at + 1] >= 0x80u8 {
+            let end = std.text.next_grapheme_bytes(line, at)
+            len = if end > at { end - at } else { 1 }
+            let shown = std.text.from_utf8_slice(line[at..at + len]) ?? "?"
+            width = std.num.max(1, std.text.grapheme_width(shown))
+        }
+        if !f(at, len, col, width) { return }
+        at += len
+        col += width
+    }
+}
+
+pub fn Doc.col_of(d: Doc, orig: [u8], at: u64) -> u64 {
+    let start = d.buf.line_start(orig, d.buf.line_of(orig, at))
+    if at - start > LONG_LINE { return at - start }
+    let line: Vec<u8> = []
+    d.buf.read(orig, start, at, mut line)
+    let end: u64 = 0
+    cells(line, d.tab) { _, _, col, width =>
+        end = col + width
+        true
+    }
+    end
+}
+
+pub fn Doc.at_col(d: Doc, orig: [u8], line: u64, want: u64) -> u64 {
+    let start = d.buf.line_start(orig, line)
+    let end = d.buf.line_end(orig, line)
+    if want > LONG_LINE { return std.num.min(start + want, end) }
+    let text: Vec<u8> = []
+    d.buf.read(orig, start, std.num.min(end, start + want * 4 + 64), mut text)
+    let found = start + text.len()
+    cells(text, d.tab) { at, _, col, width =>
+        if want < col + (width + 1) / 2 {
+            found = start + at
+            false
+        } else {
+            true
+        }
+    }
+    found
+}
+
+pub fn Doc.next_char(d: Doc, orig: [u8], at: u64) -> u64 {
+    if at >= d.buf.len() { return at }
+    let w: Vec<u8> = []
+    d.buf.read(orig, at, std.num.min(at + 64, d.buf.len()), mut w)
+    at + std.num.max(1, std.text.next_grapheme_bytes(w, 0))
+}
+
+pub fn Doc.prev_char(d: Doc, orig: [u8], at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let from = at.saturating_sub(64)
+    let w: Vec<u8> = []
+    d.buf.read(orig, from, at, mut w)
+    std.num.min(from + std.text.prev_grapheme_bytes(w, w.len()), at - 1)
+}
+
+@derive(Copy, Eq)
+enum Class { Space, Word, Punct }
+
+fn class_of(b: u8) -> Class {
+    if b == ' ' || b == '\t' || b == '\n' || b == '\r' { return .Space }
+    if b >= 0x80u8 || b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' { return .Word }
+    .Punct
+}
+
+fn Doc.run_right(d: Doc, orig: [u8], from: u64, c: Class) -> u64 {
+    let at = from
+    while at < d.buf.len() && class_of(d.buf.byte(orig, at)) == c { at += 1 }
+    at
+}
+
+fn Doc.run_left(d: Doc, orig: [u8], from: u64, c: Class) -> u64 {
+    let at = from
+    while at > 0 && class_of(d.buf.byte(orig, at - 1)) == c { at -= 1 }
+    at
+}
+
+pub fn Doc.word_right(d: Doc, orig: [u8], from: u64) -> u64 {
+    let at = d.run_right(orig, from, .Space)
+    if at < d.buf.len() { d.run_right(orig, at, class_of(d.buf.byte(orig, at))) } else { at }
+}
+
+pub fn Doc.word_left(d: Doc, orig: [u8], from: u64) -> u64 {
+    let at = d.run_left(orig, from, .Space)
+    if at > 0 { d.run_left(orig, at, class_of(d.buf.byte(orig, at - 1))) } else { 0 }
+}
+
+pub fn Doc.word_at(d: Doc, orig: [u8], at: u64) -> Caret {
+    let len = d.buf.len()
+    if len == 0 { return Caret.at(0) }
+    let right = if at < len { class_of(d.buf.byte(orig, at)) } else { Class.Space }
+    let left = if at > 0 { class_of(d.buf.byte(orig, at - 1)) } else { Class.Space }
+    let c = if right is .Word || !(left is .Word) && at < len { right } else { left }
+    if at < len && d.buf.byte(orig, at) == '\n' && !(c is .Word) { return Caret.at(at) }
+    Caret { anchor: d.run_left(orig, at, c), head: d.run_right(orig, at, c) }
+}
+
+fn Doc.first_text(d: Doc, orig: [u8], line: u64) -> u64 {
+    let end = d.buf.line_end(orig, line)
+    let at = d.buf.line_start(orig, line)
+    while at < end && (d.buf.byte(orig, at) == ' ' || d.buf.byte(orig, at) == '\t') { at += 1 }
+    at
+}
+
+fn Doc.vertical(d: Doc, orig: [u8], c: Caret, up: bool, by: u64) -> Caret {
+    let line = d.buf.line_of(orig, c.head)
+    let last = d.buf.lines() - 1
+    let goal = if c.goal == NO_GOAL { d.col_of(orig, c.head) } else { c.goal }
+    let head = if up && line == 0 { 0 } else if !up && line == last { d.buf.len() } else {
+        d.at_col(orig, if up { line.saturating_sub(by) } else { std.num.min(line + by, last) }, goal)
+    }
+    Caret { anchor: head, head, goal }
+}
+
+fn Doc.target(d: Doc, orig: [u8], c: Caret, m: Motion) -> Caret {
+    match m {
+        .Left => Caret.at(d.prev_char(orig, c.head))
+        .Right => Caret.at(d.next_char(orig, c.head))
+        .Up => d.vertical(orig, c, true, 1)
+        .Down => d.vertical(orig, c, false, 1)
+        .PageUp(n) => d.vertical(orig, c, true, n)
+        .PageDown(n) => d.vertical(orig, c, false, n)
+        .WordLeft => Caret.at(d.word_left(orig, c.head))
+        .WordRight => Caret.at(d.word_right(orig, c.head))
+        .LineStart => {
+            let line = d.buf.line_of(orig, c.head)
+            let text = d.first_text(orig, line)
+            Caret.at(if c.head == text { d.buf.line_start(orig, line) } else { text })
+        }
+        .LineEnd => Caret.at(d.buf.line_end(orig, d.buf.line_of(orig, c.head)))
+        .DocStart => Caret.at(0)
+        .DocEnd => Caret.at(d.buf.len())
+    }
+}
+
+pub fn Doc.move_by(mut d: Doc, orig: [u8], m: Motion, extend: bool) {
+    let next: Vec<Caret> = []
+    for c in d.carets {
+        if !extend && !c.is_empty() && (m is .Left | .Right) {
+            next.push(Caret.at(if m is .Left { c.lo() } else { c.hi() }))
+            continue
+        }
+        let t = d.target(orig, c, m)
+        next.push(if extend { Caret { anchor: c.anchor, ..t } } else { t })
+    }
+    d.set_carets(move next)
+}
+
+pub fn Doc.select_all(mut d: Doc) { d.set_carets([Caret { anchor: 0, head: d.buf.len() }]) }
+
+pub fn Doc.select_lines(mut d: Doc, orig: [u8]) {
+    let next: Vec<Caret> = []
+    for c in d.carets {
+        next.push(Caret {
+            anchor: d.buf.line_start(orig, d.buf.line_of(orig, c.lo()))
+            head: d.buf.line_start(orig, d.buf.line_of(orig, c.hi()) + 1)
+        })
+    }
+    d.set_carets(move next)
+}
+
+pub fn Doc.add_vertical(mut d: Doc, orig: [u8], up: bool) {
+    let next = d.carets.clone()
+    let c = d.vertical(orig, d.main(), up, 1)
+    next.push(c)
+    d.set_carets(move next)
+}
+
+pub fn Doc.insert(mut d: Doc, orig: [u8], text: [u8]) {
+    let p = Plan {}
+    for c in d.sorted() { p.put(c.lo(), c.hi(), text, text.len(), text.len()) }
+    let space = text.len() == 1 && class_of(text[0]) is .Space
+    if d.last_space && !space { d.open = false }
+    d.last_space = space
+    d.commit(orig, p.e, p.carets.clone(), if text.len() <= 8 { .Typing } else { .Other })
+}
+
+fn closing_for(b: u8) -> u8 {
+    match b {
+        '(' => ')'
+        '[' => ']'
+        '{' => '}'
+        '"' | '\'' | '`' => b
+        _ => 0
+    }
+}
+
+fn is_closing(b: u8) -> bool { b == ')' || b == ']' || b == '}' || b == '"' || b == '\'' || b == '`' }
+
+pub fn Doc.type_text(mut d: Doc, orig: [u8], text: [u8]) {
+    if text.len() != 1 { d.insert(orig, text); return }
+    let b = text[0]
+    let len = d.buf.len()
+    if is_closing(b) && d.carets.view_of().all({ c => c.is_empty() && c.head < len && d.buf.byte(orig, c.head) == b }) {
+        d.set_carets([Caret.at(c.head + 1) for c in d.carets])
+        return
+    }
+    let close = closing_for(b)
+    if close == 0 { d.insert(orig, text); return }
+    let p = Plan {}
+    let pair: [u8; 2] = [b, close]
+    let quote = b == close
+    for c in d.sorted() {
+        if !c.is_empty() {
+            let inner: Vec<u8> = [b]
+            d.buf.read(orig, c.lo(), c.hi(), mut inner)
+            inner.push(close)
+            let n = inner.len() - 1
+            p.put(c.lo(), c.hi(), inner, if c.head > c.anchor { 1 } else { n }, if c.head > c.anchor { n } else { 1 })
+            continue
+        }
+        let next = if c.head < len { d.buf.byte(orig, c.head) } else { '\n' }
+        let prev = if c.head > 0 { d.buf.byte(orig, c.head - 1) } else { '\n' }
+        let room = (class_of(next) is .Space || is_closing(next) && next != b || next == ',' || next == ';') && !(quote && class_of(prev) is .Word) && !(quote && prev == b)
+        if room { p.put(c.head, c.head, pair, 1, 1) } else { p.put(c.head, c.head, text, 1, 1) }
+    }
+    d.last_space = false
+    d.commit(orig, p.e, p.carets.clone(), .Typing)
+}
+
+fn Doc.push_indent(d: Doc, mut out: Vec<u8>) {
+    match d.indent {
+        .Tabs => out.push('\t')
+        .Spaces(n) => for _ in 0..n { out.push(' ') }
+    }
+}
+
+pub fn Doc.newline(mut d: Doc, orig: [u8]) {
+    let p = Plan {}
+    let eol: [u8] = if d.crlf { "\r\n" } else { "\n" }
+    for c in d.sorted() {
+        let line = d.buf.line_of(orig, c.lo())
+        let start = d.buf.line_start(orig, line)
+        let lead: Vec<u8> = []
+        d.buf.read(orig, start, std.num.min(d.first_text(orig, line), c.lo()), mut lead)
+        let text: Vec<u8> = []
+        text.push_bytes(eol)
+        text.push_bytes(lead)
+        let prev = if c.lo() > start { d.buf.byte(orig, c.lo() - 1) } else { '\n' }
+        let opens = prev == '{' || prev == '(' || prev == '['
+        if opens || prev == ':' { d.push_indent(mut text) }
+        let caret = text.len()
+        if opens && c.hi() < d.buf.len() && d.buf.byte(orig, c.hi()) == closing_for(prev) {
+            text.push_bytes(eol)
+            text.push_bytes(lead)
+        }
+        p.put(c.lo(), c.hi(), text, caret, caret)
+    }
+    d.open = false
+    d.last_space = true
+    d.commit(orig, p.e, p.carets.clone(), .Typing)
+}
+
+pub fn Doc.delete(mut d: Doc, orig: [u8], m: Motion) {
+    let p = Plan {}
+    for c in d.sorted() {
+        if !c.is_empty() { p.put(c.lo(), c.hi(), [], 0, 0); continue }
+        let to = d.target(orig, c, m).head
+        if m is .Left && c.head > 0 && c.head < d.buf.len() {
+            let prev = d.buf.byte(orig, c.head - 1)
+            if closing_for(prev) != 0 && d.buf.byte(orig, c.head) == closing_for(prev) {
+                p.put(c.head - 1, c.head + 1, [], 0, 0)
+                continue
+            }
+        }
+        if m is .Left && d.indent is .Spaces(n) && c.head > 0 && d.buf.byte(orig, c.head - 1) == ' ' {
+            let line = d.buf.line_of(orig, c.head)
+            let start = d.buf.line_start(orig, line)
+            if d.first_text(orig, line) >= c.head {
+                let back = (c.head - start - 1) % n + 1
+                let from = c.head
+                while c.head - from < back && d.buf.byte(orig, from - 1) == ' ' { from -= 1 }
+                p.put(from, c.head, [], 0, 0)
+                continue
+            }
+        }
+        if m is .LineStart {
+            p.put(d.buf.line_start(orig, d.buf.line_of(orig, c.head)), c.head, [], 0, 0)
+            continue
+        }
+        p.put(std.num.min(to, c.head), std.num.max(to, c.head), [], 0, 0)
+    }
+    d.commit(orig, p.e, p.carets.clone(), .Deleting)
+}
+
+fn Doc.blocks(d: Doc, orig: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for c in d.sorted() {
+        let first = d.buf.line_of(orig, c.lo())
+        let last = d.buf.line_of(orig, c.hi())
+        if last > first && d.buf.line_start(orig, last) == c.hi() { last -= 1 }
+        let n = out.len()
+        if n > 0 && out[n - 1].1 + 1 >= first {
+            out[n - 1] = (out[n - 1].0, std.num.max(last, out[n - 1].1))
+        } else {
+            out.push((first, last))
+        }
+    }
+    out
+}
+
+fn moved(e: lancet.text.Edits, carets: Vec<Caret>) -> Vec<Caret> {
+    let out: Vec<Caret> = []
+    for c in carets { out.push(Caret { anchor: moved_one(e, c.anchor), head: moved_one(e, c.head) }) }
+    out
+}
+
+fn moved_one(e: lancet.text.Edits, at: u64) -> u64 {
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    for c in e.cuts {
+        if c.from > at { break }
+        grown += c.text_to - c.text_from
+        shrunk += std.num.min(c.to, at) - c.from
+    }
+    at + grown - shrunk
+}
+
+pub fn Doc.indent_lines(mut d: Doc, orig: [u8]) {
+    let e = lancet.text.Edits {}
+    let unit: Vec<u8> = []
+    d.push_indent(mut unit)
+    for (first, last) in d.blocks(orig) {
+        for line in first..=last {
+            let at = d.buf.line_start(orig, line)
+            if d.buf.line_end(orig, line) > at { e.add(at, at, unit) }
+        }
+    }
+    d.commit(orig, e, moved(e, d.carets), .Other)
+}
+
+pub fn Doc.outdent_lines(mut d: Doc, orig: [u8]) {
+    let e = lancet.text.Edits {}
+    let width = match d.indent { .Tabs => d.tab, .Spaces(n) => n }
+    for (first, last) in d.blocks(orig) {
+        for line in first..=last {
+            let at = d.buf.line_start(orig, line)
+            let text = d.first_text(orig, line)
+            if text == at { continue }
+            let to = at + 1
+            if d.buf.byte(orig, at) == ' ' {
+                while to < text && to - at < width && d.buf.byte(orig, to) == ' ' { to += 1 }
+            }
+            e.add(at, to, [])
+        }
+    }
+    d.commit(orig, e, moved(e, d.carets), .Other)
+}
+
+pub fn Doc.tab_key(mut d: Doc, orig: [u8]) {
+    for c in d.carets {
+        if d.buf.line_of(orig, c.lo()) != d.buf.line_of(orig, c.hi()) { d.indent_lines(orig); return }
+    }
+    let .Spaces(n) = d.indent else { d.insert(orig, "\t"); return }
+    let p = Plan {}
+    for c in d.sorted() {
+        let fill: Vec<u8> = Vec.filled(n - d.col_of(orig, c.lo()) % n, ' ')
+        p.put(c.lo(), c.hi(), fill, fill.len(), fill.len())
+    }
+    d.commit(orig, p.e, p.carets.clone(), .Typing)
+}
+
+pub fn Doc.toggle_comment(mut d: Doc, orig: [u8], token: str) {
+    if token.is_empty() { return }
+    let e = lancet.text.Edits {}
+    let mark: [u8] = token
+    for (first, last) in d.blocks(orig) {
+        let all = true
+        let col = std.u64.MAX
+        for line in first..=last {
+            let at = d.first_text(orig, line)
+            let end = d.buf.line_end(orig, line)
+            if at == end { continue }
+            col = std.num.min(col, at - d.buf.line_start(orig, line))
+            if !d.has(orig, at, mark) { all = false }
+        }
+        for line in first..=last {
+            let at = d.first_text(orig, line)
+            if at == d.buf.line_end(orig, line) { continue }
+            if all {
+                let to = at + mark.len()
+                if to < d.buf.len() && d.buf.byte(orig, to) == ' ' { to += 1 }
+                e.add(at, to, [])
+            } else {
+                let put = d.buf.line_start(orig, line) + col
+                e.add(put, put, "$token ")
+            }
+        }
+    }
+    d.commit(orig, e, moved(e, d.carets), .Other)
+}
+
+fn Doc.has(d: Doc, orig: [u8], at: u64, what: [u8]) -> bool {
+    if at + what.len() > d.buf.len() { return false }
+    let got: Vec<u8> = []
+    d.buf.read(orig, at, at + what.len(), mut got)
+    std.bytes.eq(got, what)
+}
+
+pub fn Doc.delete_lines(mut d: Doc, orig: [u8]) {
+    let p = Plan {}
+    for (first, last) in d.blocks(orig) {
+        let from = d.buf.line_start(orig, first)
+        let to = d.buf.line_start(orig, last + 1)
+        if last + 1 == d.buf.lines() && first > 0 { from = d.buf.line_end(orig, first - 1) }
+        p.put(from, to, [], 0, 0)
+    }
+    d.commit(orig, p.e, p.carets.clone(), .Other)
+}
+
+pub fn Doc.move_lines(mut d: Doc, orig: [u8], up: bool) {
+    let e = lancet.text.Edits {}
+    let blocks = d.blocks(orig)
+    let lines = d.buf.lines()
+    if up && blocks[0].0 == 0 || !up && blocks[blocks.len() - 1].1 + 1 == lines { return }
+    let carets = d.sorted()
+    let next: Vec<Caret> = []
+    let k: u64 = 0
+    for (first, last) in blocks {
+        let other = if up { first - 1 } else { last + 1 }
+        let block: (u64, u64) = (d.buf.line_start(orig, first), d.buf.line_end(orig, last))
+        let swap: (u64, u64) = (d.buf.line_start(orig, other), d.buf.line_end(orig, other))
+        let a: Vec<u8> = []
+        d.buf.read(orig, block.0, block.1, mut a)
+        let b: Vec<u8> = []
+        d.buf.read(orig, swap.0, swap.1, mut b)
+        if up {
+            e.add(swap.0, swap.1, a)
+            e.add(block.0, block.1, b)
+        } else {
+            e.add(block.0, block.1, b)
+            e.add(swap.0, swap.1, a)
+        }
+        while k < carets.len() && carets[k].lo() <= block.1 {
+            let c = carets[k]
+            next.push(if up {
+                Caret { anchor: c.anchor - block.0 + swap.0, head: c.head - block.0 + swap.0 }
+            } else {
+                let by = swap.1 - block.1
+                Caret { anchor: c.anchor + by, head: c.head + by }
+            })
+            k += 1
+        }
+    }
+    d.commit(orig, e, move next, .Other)
+}
+
+pub fn Doc.duplicate_lines(mut d: Doc, orig: [u8], up: bool) {
+    let e = lancet.text.Edits {}
+    let carets = d.sorted()
+    let next: Vec<Caret> = []
+    let k: u64 = 0
+    let grown: u64 = 0
+    let eol: [u8] = if d.crlf { "\r\n" } else { "\n" }
+    for (first, last) in d.blocks(orig) {
+        let from = d.buf.line_start(orig, first)
+        let to = d.buf.line_end(orig, last)
+        let text: Vec<u8> = []
+        text.push_bytes(eol)
+        d.buf.read(orig, from, to, mut text)
+        e.add(to, to, text)
+        let by = grown + (if up { 0 } else { text.len() })
+        while k < carets.len() && carets[k].lo() <= to {
+            next.push(Caret { anchor: carets[k].anchor + by, head: carets[k].head + by })
+            k += 1
+        }
+        grown += text.len()
+    }
+    d.commit(orig, e, move next, .Other)
+}
+
+pub fn Doc.selected(d: Doc, orig: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let first = true
+    for c in d.sorted() {
+        if !first { out.push('\n') }
+        first = false
+        if c.is_empty() {
+            let line = d.buf.line_of(orig, c.head)
+            d.buf.read(orig, d.buf.line_start(orig, line), d.buf.line_start(orig, line + 1), mut out)
+        } else {
+            d.buf.read(orig, c.lo(), c.hi(), mut out)
+        }
+    }
+    out
+}
+
+pub fn Doc.cut(mut d: Doc, orig: [u8]) -> Vec<u8> {
+    let out = d.selected(orig)
+    if d.carets.view_of().all({ c => c.is_empty() }) { d.delete_lines(orig) } else { d.insert_other(orig, []) }
+    out
+}
+
+fn Doc.insert_other(mut d: Doc, orig: [u8], text: [u8]) {
+    let p = Plan {}
+    for c in d.sorted() { p.put(c.lo(), c.hi(), text, text.len(), text.len()) }
+    d.commit(orig, p.e, p.carets.clone(), .Other)
+}
+
+pub fn Doc.paste(mut d: Doc, orig: [u8], text: [u8]) {
+    let n = d.carets.len()
+    let parts: Vec<(u64, u64)> = []
+    if n > 1 {
+        let at: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(text, at, text.len(), '\n')
+            parts.push((at, end))
+            if end == text.len() || parts.len() > n { break }
+            at = end + 1
+        }
+    }
+    if parts.len() != n || n == 1 { d.insert_other(orig, text); return }
+    let p = Plan {}
+    let k: u64 = 0
+    for c in d.sorted() {
+        let part = text[parts[k].0..parts[k].1]
+        p.put(c.lo(), c.hi(), part, part.len(), part.len())
+        k += 1
+    }
+    d.commit(orig, p.e, p.carets.clone(), .Other)
+}
+
+pub fn Doc.replace_all(mut d: Doc, orig: [u8], hits: Vec<(u64, u64)>, with: [u8]) {
+    let e = lancet.text.Edits {}
+    for (from, to) in hits { e.add(from, to, with) }
+    let at = moved_one(e, d.main().head)
+    d.commit(orig, e, [Caret.at(at)], .Other)
+}

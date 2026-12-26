@@ -1,0 +1,177 @@
+namespace lancet.doc
+
+fn open(marked: str) -> (Doc, Vec<u8>) {
+    let plain: Vec<u8> = []
+    let carets: Vec<Caret> = []
+    let anchor: Option<u64> = .None
+    for i in 0..marked.len() {
+        let b = marked.byte(i)
+        if b == '|' {
+            carets.push(Caret { anchor: anchor ?? plain.len(), head: plain.len() })
+            anchor = .None
+        } else if b == '^' {
+            anchor = .Some(plain.len())
+        } else {
+            plain.push(b)
+        }
+    }
+    let d = Doc.new(plain)
+    d.set_carets(move carets)
+    (move d, move plain)
+}
+
+fn shown(d: Doc, orig: [u8]) -> str {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    for c in d.sorted() {
+        d.buf.read(orig, at, c.lo(), mut out)
+        if c.is_empty() {
+            out.push('|')
+        } else {
+            out.push(if c.head > c.anchor { '^' } else { '|' })
+            d.buf.read(orig, c.lo(), c.hi(), mut out)
+            out.push(if c.head > c.anchor { '|' } else { '^' })
+        }
+        at = c.hi()
+    }
+    d.buf.read(orig, at, d.buf.len(), mut out)
+    std.text.from_utf8(out) ?? "bad utf-8"
+}
+
+fn after(marked: str, act: (mut Doc, [u8]) -> ()) -> str {
+    let (d, orig) = open(marked)
+    act(mut d, orig)
+    shown(d, orig)
+}
+
+test "typing goes to every caret and replaces selections" {
+    assert after("a|b\nc|d\n^ef|") { mut d, o => d.type_text(o, "x") } == "ax|b\ncx|d\nx|"
+}
+
+test "brackets close, get typed over, wrap a selection and vanish together" {
+    assert after("f|") { mut d, o => d.type_text(o, "(") } == "f(|)"
+    assert after("f(|)") { mut d, o => d.type_text(o, ")") } == "f()|"
+    assert after("^ab|") { mut d, o => d.type_text(o, "[") } == "[^ab|]"
+    assert after("f(|)") { mut d, o => d.delete(o, .Left) } == "f|"
+    assert after("|name") { mut d, o => d.type_text(o, "(") } == "(|name"
+    assert after("don|") { mut d, o => d.type_text(o, "'") } == "don'|"
+}
+
+test "a new line keeps the indent and opens a block" {
+    assert after("  a|b") { mut d, o => d.newline(o) } == "  a\n  |b"
+    assert after("fn x {|}\n  y") { mut d, o => d.newline(o) } == "fn x {\n  |\n}\n  y"
+    assert after("a|\r\nb") { mut d, o => d.newline(o) } == "a\r\n|\r\nb"
+}
+
+test "delete works by character, soft tab, word and line" {
+    assert after("ab|") { mut d, o => d.delete(o, .Left) } == "a|"
+    assert after("x\n    y\n        |z") { mut d, o => d.delete(o, .Left) } == "x\n    y\n    |z"
+    assert after("one two|") { mut d, o => d.delete(o, .WordLeft) } == "one |"
+    assert after("  one two|") { mut d, o => d.delete(o, .LineStart) } == "|"
+    assert after("|ab") { mut d, o => d.delete(o, .Right) } == "|b"
+    assert after("ab cd|x|") { mut d, o => d.delete(o, .WordLeft) } == "ab |"
+}
+
+test "a caret crosses a whole emoji and an accented letter" {
+    assert after("a|👩‍👩‍👧b") { mut d, o => d.move_by(o, .Right, false) } == "a👩‍👩‍👧|b"
+    assert after("a👩‍👩‍👧|b") { mut d, o => d.move_by(o, .Left, false) } == "a|👩‍👩‍👧b"
+    assert after("привет|") { mut d, o => d.delete(o, .Left) } == "приве|"
+}
+
+test "up and down remember the column across short and wide lines" {
+    assert after("abcdef|\nx\nabcdef") { mut d, o =>
+        d.move_by(o, .Down, false)
+        d.move_by(o, .Down, false)
+    } == "abcdef\nx\nabcdef|"
+    assert after("\tab|\n      cd") { mut d, o => d.move_by(o, .Down, false) } == "\tab\n      |cd"
+    assert after("ab|") { mut d, o => d.move_by(o, .Up, false) } == "|ab"
+}
+
+test "home goes to the text first, then to the edge" {
+    assert after("  ab|") { mut d, o => d.move_by(o, .LineStart, false) } == "  |ab"
+    assert after("  |ab") { mut d, o => d.move_by(o, .LineStart, false) } == "|  ab"
+}
+
+test "words stop at punctuation" {
+    assert after("|foo.bar baz") { mut d, o => d.move_by(o, .WordRight, false) } == "foo|.bar baz"
+    assert after("foo.bar|") { mut d, o => d.move_by(o, .WordLeft, true) } == "foo.|bar^"
+    let (d, o) = open("one two_3 x|")
+    assert d.word_at(o, 5) == Caret { anchor: 4, head: 9 }
+}
+
+test "carets that meet become one" {
+    assert after("a|b|c") { mut d, o => d.move_by(o, .LineEnd, false) } == "abc|"
+    assert after("^ab|^cd|") { mut d, o => d.move_by(o, .Left, false) } == "|ab|cd"
+}
+
+test "indent, outdent and comments act on whole lines" {
+    assert after("^a\n\nb|") { mut d, o => d.tab_key(o) } == "    ^a\n\n    b|"
+    assert after("^    a\n  b\nc|") { mut d, o => d.outdent_lines(o) } == "^  a\nb\nc|"
+    assert after("  ^a\n    b|") { mut d, o => d.toggle_comment(o, "//") } == "  // ^a\n  //   b|"
+    assert after("  // ^a\n  //   b|") { mut d, o => d.toggle_comment(o, "//") } == "  ^a\n    b|"
+}
+
+test "lines move, copy and go away" {
+    assert after("a\nb|\nc") { mut d, o => d.move_lines(o, true) } == "b|\na\nc"
+    assert after("a\nb|\nlonger") { mut d, o => d.move_lines(o, false) } == "a\nlonger\nb|"
+    assert after("a|\nb") { mut d, o => d.duplicate_lines(o, false) } == "a\na|\nb"
+    assert after("a\nb|\nc") { mut d, o => d.delete_lines(o) } == "a\n|c"
+    assert after("a\nb|") { mut d, o => d.delete_lines(o) } == "a|"
+}
+
+test "paste spreads lines over carets and cut takes the line" {
+    assert after("|-|-") { mut d, o => d.paste(o, "x\ny") } == "x|-y|-"
+    assert after("|-") { mut d, o => d.paste(o, "x\ny") } == "x\ny|-"
+    let (d, o) = open("a\nb|b\nc")
+    assert (std.text.from_utf8(d.cut(o)) ?? "") == "bb\n"
+    assert shown(d, o) == "a\n|c"
+}
+
+test "undo takes back a word at a time and knows the saved state" {
+    let (d, o) = open("|")
+    for c in ["o", "n", "e", " ", "t", "w", "o"] { d.type_text(o, c) }
+    d.undo(o)
+    assert shown(d, o) == "one |"
+    d.mark_saved()
+    d.undo(o)
+    assert shown(d, o) == "|"
+    assert d.is_dirty()
+    d.redo(o)
+    assert !d.is_dirty()
+    d.type_text(o, "x")
+    assert d.is_dirty()
+    assert !d.redo(o)
+}
+
+test "random actions keep carets ordered and undo to the start" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let (d, o) = open("fn main() {\n\tlet x = \"привет 👋\"\n    if y { z }\n}\n\nlast|")
+    let first = shown(d, o)
+    let texts = ["a", "(", "\"", " ", "}", "é", "x\ny", "\t"]
+    let moves: Vec<Motion> = [.Left, .Right, .Up, .Down, .WordLeft, .WordRight, .LineStart, .LineEnd, .DocStart, .DocEnd]
+    for _ in 0..200 {
+        match r.below(14) {
+            0 | 1 | 2 => d.type_text(o, texts[r.below(texts.len())])
+            3 => d.newline(o)
+            4 => d.delete(o, moves[r.below(6)])
+            5 => d.tab_key(o)
+            6 => d.outdent_lines(o)
+            7 => d.toggle_comment(o, "//")
+            8 => d.move_lines(o, r.below(2) == 0)
+            9 => d.duplicate_lines(o, r.below(2) == 0)
+            10 => d.add_vertical(o, r.below(2) == 0)
+            11 => d.paste(o, d.selected(o))
+            _ => d.move_by(o, moves[r.below(moves.len())], r.below(2) == 0)
+        }
+        let end: u64 = 0
+        for c in d.sorted() {
+            assert c.lo() >= end && c.hi() <= d.buf.len()
+            end = c.hi()
+        }
+        assert std.bytes.is_valid_utf8(std.bytes.of_str(shown(d, o)))
+        if d.buf.len() > 20_000 { break }
+    }
+    while d.undo(o) {}
+    d.set_carets([Caret.at(d.buf.len())])
+    assert shown(d, o) == first
+}
