@@ -31,6 +31,8 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     let frames: Vec<u64> = []
     let mark: u64 = 0
     let turns: u64 = 0
+    let typed: u64 = 0
+    let seen = false
     for arg in std.os.args() { lancet.io.open(mut a, mut files, std.path.resolve(arg) catch { std.sys.IoError { .. } => arg.clone() }) }
     let shelf = lancet.io.Shelf {}
     let pending: lancet.io.Pending = .Calm
@@ -87,26 +89,28 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         }
         if a.step(files) { r.wake_now() }
         if shot is .Some(path) {
-            let now = std.perf.now_ns()
-            if turns == 0 { std.sys.Stdio.eprintln("first turn ${(now - began) / 1000} us") }
+            if turns == 0 { std.sys.Stdio.eprintln("first turn ${(std.perf.now_ns() - began) / 1000} us") }
+            let len = if a.tabs.is_empty() { 0 } else { a.tabs[a.active].doc.buf.len() }
             if turns == 60 {
                 let _ = r.with_window(WIN) { mut sh =>
                     let ok = sh.screenshot(path)
-                    std.sys.Stdio.eprintln("window ${a.w}x${a.h} ui scale ${sh.ui_scale()} cell ${a.cell} saved $ok")
+                    std.sys.Stdio.eprintln("window ${a.w}x${a.h} cell ${a.cell} saved $ok, $len bytes")
                 }
             }
-            if turns > 61 && turns <= 361 { frames.push(now - mark) }
-            if turns == 361 {
+            if seen { frames.push(std.perf.now_ns() - mark) }
+            if frames.len() == 300 || turns == 3000 {
                 frames.sort()
-                std.sys.Stdio.eprintln("key to frame p50 ${frames[150] / 1000} us, p99 ${frames[297] / 1000} us, worst ${frames[299] / 1000} us")
+                if frames.len() == 300 { std.sys.Stdio.eprintln("key to frame p50 ${frames[150] / 1000} us, p99 ${frames[297] / 1000} us, worst ${frames[299] / 1000} us") }
+                std.sys.Stdio.eprintln("${frames.len()} keys arrived, $len bytes")
                 live = false
             }
+            if turns >= 60 && (seen || turns == 60) {
+                typed = len
+                mark = std.perf.now_ns()
+                let _ = r.with_window(WIN) { mut sh => { let _ = sh.post_event(ui.engine.EV_TEXT, 0, 0, 0x436) } }
+                seen = false
+            } else { seen = turns > 60 && len > typed }
             turns += 1
-            mark = std.perf.now_ns()
-            if turns > 61 {
-                let ev = ui.InputEvent { kind: .Text { text: "x" }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: a.w, h: a.h }, mods: ui.Mods {}, time_ns: 0 }
-                let _ = r.send(mut a, WIN, .Input(move ev)) { mut s, move m, mut _ => lancet.app.update(mut s, files, move m) }
-            }
             r.wake_now()
         }
     }

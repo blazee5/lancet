@@ -31,6 +31,11 @@ pub fn main() -> u8 {
                     .List { path } => lancet.io.list(mut a, path)
                     .Walk => a.set_items(files, lancet.io.project_files(a.root))
                     .Themes => a.set_items(files, shelf.names.clone())
+                    .Save { ix } => {
+                        let from = std.perf.now_ns()
+                        let ok = lancet.io.write(mut a, files, ix)
+                        std.sys.Stdio.eprintln("save $ok in ${(std.perf.now_ns() - from) / 1_000_000} ms")
+                    }
                     _ => ()
                 }
             }
