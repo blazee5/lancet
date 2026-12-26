@@ -171,6 +171,17 @@ fn Raw.pick(r: Raw, names: str, fallback: ui.Color) -> ui.Color {
     fallback
 }
 
+fn over(bg: ui.Color, top: ui.Color) -> ui.Color { ui.Color.mix_srgb(bg, top.with_alpha(1.0), top.a) }
+
+fn Theme.flat(move t: Theme) -> Theme {
+    let bg = t.bg
+    Theme {
+        line: over(bg, t.line), selection: over(bg, t.selection), hit: over(bg, t.hit), hit_on: over(bg, t.hit_on), border: over(bg, t.border)
+        row_on: over(t.side, t.row_on), side: over(bg, t.side), tabs: over(bg, t.tabs), tab_on: over(bg, t.tab_on), popup: over(bg, t.popup), field: over(bg, t.field)
+        ..t
+    }
+}
+
 pub fn Raw.finish(r: Raw, name: str) -> Theme {
     let bg = r.pick("editor.background", ui.Color.from_rgb(if r.dark { 0x1f1f1f } else { 0xffffff }, 1.0))
     let fg = r.pick("editor.foreground foreground", ui.Color.from_rgb(if r.dark { 0xcccccc } else { 0x3b3b3b }, 1.0))
@@ -185,7 +196,7 @@ pub fn Raw.finish(r: Raw, name: str) -> Theme {
         tones.push(color)
     }
     let side = r.pick("sideBar.background", bg)
-    Theme {
+    Theme.flat(Theme {
         name: name.clone(), dark: r.dark, bg, fg
         line_no: r.pick("editorLineNumber.foreground", ui.Color.mix_srgb(bg, fg, 0.4))
         line_no_on: r.pick("editorLineNumber.activeForeground", fg)
@@ -204,33 +215,33 @@ pub fn Raw.finish(r: Raw, name: str) -> Theme {
         field: r.pick("input.background", ui.Color.mix_srgb(bg, fg, 0.08))
         accent, dim: r.pick("tab.inactiveForeground descriptionForeground", ui.Color.mix_srgb(bg, fg, 0.55))
         tones: move tones
-    }
+    })
 }
 
 fn c(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 
 pub fn default_dark() -> Theme {
     let fg = c(0xc9cdd6)
-    Theme {
+    Theme.flat(Theme {
         name: "Lancet Dark", dark: true, bg: c(0x14161a), fg
         line_no: c(0x4a505c), line_no_on: c(0xaab1bf), line: c(0xffffff).with_alpha(0.035), selection: c(0x3d6fb8).with_alpha(0.45), caret: c(0xff6b5e)
         hit: c(0xe5b454).with_alpha(0.28), hit_on: c(0xe5b454).with_alpha(0.6)
         side: c(0x101215), side_fg: c(0xa4aab6), row_on: c(0x262b34), tabs: c(0x101215), tab_on: c(0x14161a), tab_fg: c(0xe6e9ef)
         border: c(0x23272f), popup: c(0x1b1e24), field: c(0x101215), accent: c(0xff6b5e), dim: c(0x737a88)
         tones: [fg, fg, c(0xff7b72), c(0x9ece8a), c(0x5f6675), c(0xe5b454), c(0x6cc4d6), c(0x7fb0ff), c(0xd4b8ff), c(0xe9c7a1), fg, c(0xe5b454), c(0x8f97a6), c(0x7d8594), c(0x9ece8a), c(0xff7b72), c(0x5f6675)]
-    }
+    })
 }
 
 pub fn default_light() -> Theme {
     let fg = c(0x24292f)
-    Theme {
+    Theme.flat(Theme {
         name: "Lancet Light", dark: false, bg: c(0xfcfcfb), fg
         line_no: c(0xb3b7be), line_no_on: c(0x4b515b), line: c(0x000000).with_alpha(0.035), selection: c(0x5b9bff).with_alpha(0.32), caret: c(0xd63a2b)
         hit: c(0xf0b429).with_alpha(0.32), hit_on: c(0xf0b429).with_alpha(0.7)
         side: c(0xf3f3f1), side_fg: c(0x4b515b), row_on: c(0xe2e3e2), tabs: c(0xf3f3f1), tab_on: c(0xfcfcfb), tab_fg: c(0x24292f)
         border: c(0xe1e2e0), popup: c(0xffffff), field: c(0xf3f3f1), accent: c(0xd63a2b), dim: c(0x868c96)
         tones: [fg, fg, c(0xc2342b), c(0x2f7d32), c(0x8b919b), c(0xa15c00), c(0x0b7285), c(0x1f5fcc), c(0x7a3fc4), c(0x8a4b08), fg, c(0xa15c00), c(0x5b626d), c(0x6b727d), c(0x2f7d32), c(0xc2342b), c(0x8b919b)]
-    }
+    })
 }
 
 fn load_raw(path: str, depth: u64, mut r: Raw) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {

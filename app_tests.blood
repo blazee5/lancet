@@ -1,0 +1,236 @@
+namespace lancet.app
+
+fn at_cell(a: App, line: f32, col: f32) -> (f32, f32) {
+    let f = a.frame()
+    (f.text.x + f.gutter + col * a.cell + 1.0, f.text.y + line * a.line_h() + 5.0)
+}
+
+fn send(mut a: App, files: Files, move kind: ui.InputKind, x: f32, y: f32, mods: ui.Mods) {
+    update(mut a, files, .Input(ui.InputEvent { kind: move kind, x, y, rect: ui.Rect { x: 0.0, y: 0.0, w: 1200.0, h: 800.0 }, mods, time_ns: 0 }))
+}
+
+fn press_key(mut a: App, files: Files, keys: str) {
+    let (key, mods) = lancet.keys.parse(keys) ?? (ui.KeyIn.Escape, ui.Mods {})
+    send(mut a, files, .Key { key, repeat: false }, 0.0, 0.0, mods)
+}
+
+fn write_text(mut a: App, files: Files, s: str) { send(mut a, files, .Text { text: s.clone() }, 0.0, 0.0, ui.Mods {}) }
+
+fn click(mut a: App, files: Files, line: f32, col: f32, clicks: u32, mods: ui.Mods) {
+    let (x, y) = at_cell(a, line, col)
+    send(mut a, files, .Down { button: .Left, clicks }, x, y, mods)
+    send(mut a, files, .Up { button: .Left }, x, y, mods)
+}
+
+fn body(a: App, files: Files) -> str {
+    let out: Vec<u8> = []
+    let d = a.tabs[a.active].doc
+    d.buf.read(files.view(a.active), 0, d.buf.len(), mut out)
+    std.text.from_utf8(out) ?? ""
+}
+
+fn drain(mut a: App, mut files: Files) needs { std.sys.Fs } {
+    for e in std.mem.take(mut a.effects) {
+        match e {
+            .Open { path } => lancet.io.open(mut a, mut files, path)
+            .Close { ix } => lancet.io.close(mut a, mut files, ix)
+            .Save { ix } => { let _ = lancet.io.write(mut a, files, ix) }
+            .List { path } => lancet.io.list(mut a, path)
+            .Walk => a.set_items(files, ["src/main.rs", "src/lib.rs", "readme.md"])
+            .CheckDisk => lancet.io.check_disk(mut a, mut files)
+            _ => ()
+        }
+    }
+}
+
+fn start() -> App { App.new(lancet.theme.default_dark()) }
+
+test "a click puts the caret, a double click picks the word, shift extends, alt adds" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.txt", "one two\nthree four\nfive")?
+        let a = start()
+        let files = Files.new()
+        lancet.io.open(mut a, mut files, "/a.txt")
+        click(mut a, files, 1.0, 3.0, 1, ui.Mods {})
+        assert a.tabs[0].doc.main() == lancet.doc.Caret.at(11)
+        click(mut a, files, 1.0, 7.0, 2, ui.Mods {})
+        assert a.tabs[0].doc.main() == lancet.doc.Caret { anchor: 14, head: 18 }
+        click(mut a, files, 0.0, 0.0, 1, ui.Mods {})
+        click(mut a, files, 2.0, 2.0, 1, ui.Mods { shift: true })
+        assert a.tabs[0].doc.main() == lancet.doc.Caret { anchor: 0, head: 21 }
+        click(mut a, files, 0.0, 1.0, 1, ui.Mods {})
+        click(mut a, files, 2.0, 1.0, 1, ui.Mods { opt: true })
+        write_text(mut a, files, "X")
+        assert body(a, files) == "oXne two\nthree four\nfXive"
+        files.close()
+    }
+}
+
+test "dragging selects and by word after a double click" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.txt", "one two three")?
+        let a = start()
+        let files = Files.new()
+        lancet.io.open(mut a, mut files, "/a.txt")
+        let (x, y) = at_cell(a, 0.0, 5.0)
+        send(mut a, files, .Down { button: .Left, clicks: 2 }, x, y, ui.Mods {})
+        send(mut a, files, .Move, x + a.cell * 5.0, y, ui.Mods {})
+        assert a.tabs[0].doc.main() == lancet.doc.Caret { anchor: 4, head: 13 }
+        send(mut a, files, .Move, x - a.cell * 4.0, y, ui.Mods {})
+        assert a.tabs[0].doc.main() == lancet.doc.Caret { anchor: 7, head: 0 }
+        files.close()
+    }
+}
+
+test "find jumps while typing, steps around, and replaces everything in one undo" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.txt", "cat dog cat bird cat")?
+        let a = start()
+        let files = Files.new()
+        lancet.io.open(mut a, mut files, "/a.txt")
+        press_key(mut a, files, "cmd+alt+f")
+        write_text(mut a, files, "ca")
+        write_text(mut a, files, "t")
+        assert a.find.hits.len() == 3
+        assert a.tabs[0].doc.main() == lancet.doc.Caret { anchor: 0, head: 3 }
+        press_key(mut a, files, "enter")
+        assert a.hit_index() == .Some(1)
+        press_key(mut a, files, "shift+enter")
+        press_key(mut a, files, "shift+enter")
+        assert a.hit_index() == .Some(2)
+        press_key(mut a, files, "tab")
+        write_text(mut a, files, "fox")
+        press_key(mut a, files, "cmd+enter")
+        assert body(a, files) == "fox dog fox bird fox"
+        press_key(mut a, files, "escape")
+        assert !a.find.open && a.focus is .Text
+        press_key(mut a, files, "cmd+z")
+        assert body(a, files) == "cat dog cat bird cat"
+        files.close()
+    }
+}
+
+test "add next occurrence then type changes both" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.txt", "ab ab ab")?
+        let a = start()
+        let files = Files.new()
+        lancet.io.open(mut a, mut files, "/a.txt")
+        for _ in 0..3 { press_key(mut a, files, "cmd+d") }
+        write_text(mut a, files, "x")
+        assert body(a, files) == "x x x"
+        files.close()
+    }
+}
+
+test "the palette opens a file, runs a command and goes to a line" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/src")?
+        std.sys.write_text("/p/src/lib.rs", "a\nb\nc\nd")?
+        let a = start()
+        let files = Files.new()
+        lancet.io.open(mut a, mut files, "/p")
+        press_key(mut a, files, "cmd+p")
+        drain(mut a, mut files)
+        write_text(mut a, files, "lib")
+        press_key(mut a, files, "enter")
+        drain(mut a, mut files)
+        assert a.tabs[0].path == "/p/src/lib.rs"
+        press_key(mut a, files, "ctrl+g")
+        write_text(mut a, files, "3")
+        press_key(mut a, files, "enter")
+        assert a.tabs[0].doc.main() == lancet.doc.Caret.at(4)
+        press_key(mut a, files, "cmd+shift+p")
+        write_text(mut a, files, "delete line")
+        press_key(mut a, files, "enter")
+        assert body(a, files) == "a\nb\nd"
+        files.close()
+    }
+}
+
+test "folders open and shut in the sidebar" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/src/deep")?
+        std.sys.write_text("/p/src/lib.rs", "")?
+        std.sys.write_text("/p/a.txt", "")?
+        let a = start()
+        let files = Files.new()
+        lancet.io.open(mut a, mut files, "/p")
+        assert [n.name.clone() for n in a.tree] == ["src", "a.txt"]
+        send(mut a, files, .Down { button: .Left, clicks: 1 }, 40.0, TABS_H + 5.0, ui.Mods {})
+        drain(mut a, mut files)
+        assert [n.name.clone() for n in a.tree] == ["src", "deep", "lib.rs", "a.txt"]
+        assert [n.depth for n in a.tree] == [0, 1, 1, 0]
+        send(mut a, files, .Down { button: .Left, clicks: 1 }, 40.0, TABS_H + 5.0, ui.Mods {})
+        assert [n.name.clone() for n in a.tree] == ["src", "a.txt"]
+        files.close()
+    }
+}
+
+test "saving writes the edited text and clears the dirty mark" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.txt", "hello")?
+        let a = start()
+        let files = Files.new()
+        lancet.io.open(mut a, mut files, "/a.txt")
+        press_key(mut a, files, "cmd+right")
+        write_text(mut a, files, " world")
+        assert a.tabs[0].doc.is_dirty()
+        press_key(mut a, files, "cmd+s")
+        drain(mut a, mut files)
+        assert (std.sys.Fs.read_text("/a.txt") catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed { .. } => ""
+        }) == "hello world"
+        assert !a.tabs[0].doc.is_dirty()
+        assert !(std.sys.Fs.exists("/a.txt.lancet-tmp") catch { std.sys.IoError { .. } => true })
+        press_key(mut a, files, "cmd+z")
+        assert body(a, files) == "hello"
+        files.close()
+    }
+}
+
+test "closing tabs keeps each file with its own text" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a", "AAA")?
+        std.sys.write_text("/b", "BBB")?
+        std.sys.write_text("/c", "CCC")?
+        let a = start()
+        let files = Files.new()
+        for p in ["/a", "/b", "/c", "/a"] { lancet.io.open(mut a, mut files, p) }
+        assert a.tabs.len() == 3 && a.active == 0
+        press_key(mut a, files, "cmd+w")
+        drain(mut a, mut files)
+        assert body(a, files) == "BBB"
+        press_key(mut a, files, "cmd+2")
+        assert body(a, files) == "CCC"
+        press_key(mut a, files, "cmd+w")
+        drain(mut a, mut files)
+        press_key(mut a, files, "cmd+w")
+        drain(mut a, mut files)
+        assert a.tabs.is_empty()
+        press_key(mut a, files, "cmd+z")
+        files.close()
+    }
+}
+
+test "the caret stays on screen while moving and the wheel stops at the ends" {
+    provide { std.sys.MemFs } {
+        let long = ""
+        for i in 0..500 { long.push("line $i\n") }
+        std.sys.write_text("/a", long)?
+        let a = start()
+        let files = Files.new()
+        lancet.io.open(mut a, mut files, "/a")
+        for _ in 0..100 { press_key(mut a, files, "down") }
+        let top = a.tabs[0].scroll.to_u64()
+        assert top <= 100 && top + a.rows() > 100
+        press_key(mut a, files, "cmd+down")
+        assert a.tabs[0].scroll.to_u64() + a.rows() > 500
+        for _ in 0..50 { send(mut a, files, .Wheel { dx: 0.0, dy: -900.0, precise: true }, 400.0, 400.0, ui.Mods {}) }
+        assert a.tabs[0].scroll == 0.0
+        for _ in 0..50 { send(mut a, files, .Wheel { dx: 0.0, dy: 900.0, precise: true }, 400.0, 400.0, ui.Mods {}) }
+        assert a.tabs[0].scroll == 500.0
+        files.close()
+    }
+}

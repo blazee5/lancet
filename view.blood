@@ -7,11 +7,12 @@ pub fn draw(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.ap
     let fill = ui.Box { h: .Fill }
     v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
         v.stack("text", fill) { mut v => if a.tabs.is_empty() { welcome(a, mut v) } else { text(a, files, mut v) } }
-        v.stack("chrome", fill) { mut v =>
-            if !a.tabs.is_empty() { gutter(a, files, mut v) }
+        if !a.tabs.is_empty() { v.stack("gutter", fill) { mut v => gutter(a, files, mut v) } }
+        if a.side_on { v.stack("side", fill) { mut v => side(a, mut v) } }
+        v.stack("bars", fill) { mut v =>
             tabs(a, mut v)
             find(a, mut v)
-            side(a, mut v)
+            root_name(a, mut v)
             status(a, files, mut v)
         }
         if a.palette.open { v.stack("popup", fill) { mut v => popup(a, mut v) } }
@@ -30,7 +31,8 @@ fn rect(mut v: ui.View<lancet.app.Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui
 
 fn put(mut v: ui.View<lancet.app.Msg>, s: str, x: f32, y: f32, h: f32, color: ui.Color, font: ui.Font) {
     if s.is_empty() { return }
-    let _ = v.paint_text(s, ui.PaintText { at: ui.Rect { x, y, w: 4000.0, h }, color, font })
+    let size = std.f32.round(font.size_pt * 1.2)
+    let _ = v.paint_text(s, ui.PaintText { at: ui.Rect { x, y: snap(y + (h - size) / 2.0), w: 4000.0, h: size }, color, font })
 }
 
 fn label(face: u8) -> ui.Font { ui.Font.sized(TEXT_PT, face) }
@@ -106,7 +108,7 @@ fn text(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.app.Ms
         if !long {
             let g = guide
             while g < depth {
-                if g >= col0 { rect(mut v, x0 + g.to_f32() * a.cell, y, 1.0, lh, a.theme.fg.with_alpha(0.08), 0.0) }
+                if g >= col0 { rect(mut v, x0 + g.to_f32() * a.cell, y, 1.0, lh, ui.Color.mix_srgb(a.theme.bg, a.theme.fg, 0.1), 0.0) }
                 g += guide
             }
         }
@@ -194,7 +196,7 @@ fn gutter(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.app.
     }
     let (top, size) = a.thumb()
     if size < f.text.h - 1.0 {
-        rect(mut v, f.text.x + f.text.w - 9.0, top + 2.0, 6.0, size - 4.0, a.theme.fg.with_alpha(if a.drag is .Bar { .. } { 0.35 } else { 0.16 }), 3.0)
+        rect(mut v, f.text.x + f.text.w - 9.0, top + 2.0, 6.0, size - 4.0, ui.Color.mix_srgb(a.theme.bg, a.theme.fg, if a.drag is .Bar { .. } { 0.4 } else { 0.2 }), 3.0)
     }
 }
 
@@ -235,7 +237,7 @@ fn field(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>, at: ui.Rect, d: lanc
 }
 
 fn chip(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>, at: ui.Rect, s: str, on: bool) {
-    if on { rect(mut v, at.x, at.y, at.w, at.h, a.theme.accent.with_alpha(0.28), 5.0) }
+    if on { rect(mut v, at.x, at.y, at.w, at.h, ui.Color.mix_srgb(a.theme.popup, a.theme.accent, 0.35), 5.0) }
     let w = v.measure_text(s, label(ui.FACE_MEDIUM))
     put(mut v, s, at.x + (at.w - w) / 2.0, at.y, at.h, if on { a.theme.fg } else { a.theme.dim }, label(ui.FACE_MEDIUM))
 }
@@ -268,7 +270,6 @@ fn find(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
 }
 
 fn side(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
-    if !a.side_on { return }
     let f = a.frame().side
     rect(mut v, 0.0, 0.0, f.w, f.h, a.theme.side, 0.0)
     let first = (a.tree_scroll / lancet.app.ROW_H).to_u64()
@@ -283,10 +284,15 @@ fn side(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
         let name = fit(mut v, n.name, label(ui.FACE_REGULAR), f.w - x - 24.0)
         put(mut v, name, x + 14.0, y, lancet.app.ROW_H, if n.path == open { a.theme.tab_fg } else { a.theme.side_fg }, label(ui.FACE_REGULAR))
     }
-    rect(mut v, 0.0, 0.0, f.w, lancet.app.TABS_H, a.theme.side, 0.0)
+    rect(mut v, f.w - 1.0, 0.0, 1.0, f.h, a.theme.border, 0.0)
+}
+
+fn root_name(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
+    if !a.side_on { return }
+    let f = a.frame().side
+    rect(mut v, 0.0, 0.0, f.w - 1.0, lancet.app.TABS_H, a.theme.side, 0.0)
     let name = std.path.file_name(a.root) ?? a.root.clone()
     put(mut v, fit(mut v, name, label(ui.FACE_SEMIBOLD), f.w - 28.0), 14.0, 0.0, lancet.app.TABS_H, a.theme.side_fg, label(ui.FACE_SEMIBOLD))
-    rect(mut v, f.w - 1.0, 0.0, 1.0, f.h, a.theme.border, 0.0)
 }
 
 pub fn size_text(n: u64) -> str {
@@ -313,7 +319,8 @@ fn status(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.app.
     let right = "$where     $kind     ${if t.doc.crlf { "CRLF" } else { "LF" }}     ${t.hl.lang}     ${size_text(t.doc.buf.len())}"
     let w = v.measure_text(right, font)
     put(mut v, right, f.w - w - 14.0, f.y, f.h, a.theme.dim, font)
-    let left = if a.note.is_empty() { t.path.clone() } else { a.note.clone() }
+    let near = !a.root.is_empty() && t.path.starts_with("${a.root}/")
+    let left = if !a.note.is_empty() { a.note.clone() } else if near { t.path[a.root.len() + 1..t.path.len()].clone() } else { t.path.clone() }
     put(mut v, fit(mut v, left, font, f.w - w - 50.0), 14.0, f.y, f.h, if a.note.is_empty() { a.theme.dim } else { a.theme.fg }, font)
 }
 

@@ -1,7 +1,7 @@
 namespace lancet.doc
 
 pub const NO_GOAL: u64 = std.u64.MAX
-pub const LONG_LINE: u64 = 262_144
+pub const LONG_LINE: u64 = 32_768
 
 @derive(Copy, Eq)
 pub struct Caret { pub anchor: u64, pub head: u64, pub goal: u64 = NO_GOAL }
