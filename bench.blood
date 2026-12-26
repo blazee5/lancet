@@ -1,0 +1,58 @@
+namespace lancet.bench
+
+fn report(name: str, count: u64, since: u64) needs { std.sys.Stdio } {
+    let ns = std.perf.now_ns() - since
+    std.sys.Stdio.eprintln("$name: ${ns / count / 1000}.${ns / count % 1000 / 100} us")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let t = std.perf.now_ns()
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(std.os.args()[0]))?
+            defer { let _ = try std.ReadMap.close(move map) }
+            let _ = try map.advise(.WillNeed)
+            let orig = map.view_of()
+            let b = lancet.text.Buffer.new(orig)
+            report("open and index", 1, t)
+            let r = std.rand.seeded(1)
+            let sum: u64 = 0
+            t = std.perf.now_ns()
+            for _ in 0..1000 { sum += b.line_start(orig, r.below(b.lines())) }
+            report("go to random line", 1000, t)
+            t = std.perf.now_ns()
+            for i in 0..1000 {
+                let e = lancet.text.Edits {}
+                e.add(b.len() / 2 + i, b.len() / 2 + i, "x")
+                sum += b.edit(orig, e).spans.len()
+            }
+            report("type one character", 1000, t)
+            t = std.perf.now_ns()
+            for _ in 0..10_000 {
+                let e = lancet.text.Edits {}
+                let at = r.below(b.len())
+                e.add(at, at, "y")
+                sum += b.edit(orig, e).spans.len()
+            }
+            report("edit at a random place", 10_000, t)
+            std.sys.Stdio.eprintln("pieces ${b.piece_count()}")
+            t = std.perf.now_ns()
+            let e = lancet.text.Edits {}
+            for i in 0..1_000_000 { e.add(i * 1000, i * 1000 + 3, "zz") }
+            let undo = b.edit(orig, e)
+            report("replace in 1M places", 1, t)
+            t = std.perf.now_ns()
+            let _ = b.apply(orig, undo)
+            report("undo 1M places", 1, t)
+            t = std.perf.now_ns()
+            let all = lancet.text.Edits {}
+            all.add(0, b.len(), "")
+            let gone = b.edit(orig, all)
+            report("delete everything", 1, t)
+            t = std.perf.now_ns()
+            let _ = b.apply(orig, gone)
+            report("undo it", 1, t)
+            (sum.black_box() & 0).to_u8()
+        } catch { _ => 1 }
+    }
+}

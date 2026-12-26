@@ -1,0 +1,126 @@
+namespace lancet.text
+
+fn naive_edit(old: Vec<u8>, e: Edits) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    for c in e.cuts {
+        out.push_bytes(old[at..c.from])
+        out.push_bytes(e.bytes[c.text_from..c.text_to])
+        at = c.to
+    }
+    out.push_bytes(old[at..old.len()])
+    out
+}
+
+fn text_of(b: Buffer, orig: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b.read(orig, 0, b.len(), mut out)
+    out
+}
+
+fn agrees(b: Buffer, orig: [u8], want: Vec<u8>) -> bool {
+    if b.len() != want.len() || text_of(b, orig) != want { return false }
+    let line: u64 = 0
+    let start: u64 = 0
+    for i in 0..want.len() {
+        if b.line_of(orig, i) != line || b.byte(orig, i) != want[i] { return false }
+        if want[i] == '\n' {
+            if b.line_start(orig, line) != start { return false }
+            line += 1
+            start = i + 1
+        }
+    }
+    b.lines() == line + 1 && b.line_start(orig, line) == start && b.line_of(orig, want.len()) == line
+}
+
+fn random_text(mut d: std.rand.Rng, most: u64) -> Vec<u8> {
+    [(if d.below(5) == 0 { '\n' } else { 'a' + d.below(26).to_u8() }) for _ in 0..d.below(most + 1)]
+}
+
+fn random_edits(mut d: std.rand.Rng, len: u64) -> Edits {
+    let e = Edits {}
+    let at: u64 = 0
+    for _ in 0..1 + d.below(4) {
+        let from = at + d.below(len - at + 1)
+        let to = from + d.below(std.num.min(len - from, 12) + 1)
+        e.add(from, to, random_text(mut d, 6))
+        at = to
+    }
+    e
+}
+
+test "random edits, undo and redo match a plain byte array" (seed: u64) {
+    let d = std.rand.seeded(seed)
+    let orig = random_text(mut d, 300)
+    let b = Buffer.new(orig)
+    let states: Vec<Vec<u8>> = [orig.clone()]
+    let undos: Vec<Change> = []
+    for _ in 0..60 {
+        let e = random_edits(mut d, b.len())
+        let next = naive_edit(states[states.len() - 1], e)
+        undos.push(b.edit(orig, e))
+        assert agrees(b, orig, next)
+        states.push(move next)
+    }
+    let redos: Vec<Change> = []
+    for k in 0..60 {
+        redos.push(b.apply(orig, undos[59 - k]))
+        assert agrees(b, orig, states[59 - k])
+    }
+    for k in 0..60 {
+        let _ = b.apply(orig, redos[59 - k])
+        assert text_of(b, orig) == states[k + 1]
+    }
+}
+
+test "line lookup crosses index blocks" {
+    let orig: Vec<u8> = []
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while orig.len() < 200_000 {
+        starts.push(orig.len())
+        orig.push_u64(i)
+        orig.push_byte('\n')
+        i += 1
+    }
+    let b = Buffer.new(orig)
+    assert b.lines() == 1 + starts.len()
+    for n in 0..starts.len() {
+        if n % 97 != 0 && starts[n] % BLOCK > 16 { continue }
+        assert b.line_start(orig, n) == starts[n]
+        assert b.line_of(orig, starts[n]) == n
+    }
+    assert b.line_start(orig, starts.len()) == orig.len()
+}
+
+test "typing in one place stays one piece" {
+    let orig = std.bytes.of_str("hello world")
+    let b = Buffer.new(orig)
+    for i in 0..100 {
+        let e = Edits {}
+        e.add(5 + i, 5 + i, "x")
+        let _ = b.edit(orig, e)
+    }
+    assert b.piece_count() == 3
+}
+
+test "line end leaves out a carriage return" {
+    let orig = std.bytes.of_str("ab\r\n\r\ncd")
+    let b = Buffer.new(orig)
+    assert b.line_end(orig, 0) == 2
+    assert b.line_end(orig, 1) == 4
+    assert b.line_end(orig, 2) == 8
+}
+
+test "an empty file has one empty line" {
+    let b = Buffer.new([])
+    assert b.lines() == 1
+    assert b.line_start([], 0) == 0
+    assert b.line_end([], 0) == 0
+    let e = Edits {}
+    e.add(0, 0, "a\nb")
+    let undo = b.edit([], e)
+    assert b.lines() == 2
+    let _ = b.apply([], undo)
+    assert b.len() == 0
+}

@@ -1,0 +1,53 @@
+namespace lancet
+
+@derive(Copy, Eq) pub enum Msg { Quit, Typed(u64) }
+pub struct State { typed: u64 = 0, note: str = "" }
+
+fn draw(file: [u8], s: State, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1e2127, 1.0)) })
+    let mono = ui.Font.sized(13.0, ui.FACE_MONO)
+    v.stack("editor", ui.Box { h: .Fill, style: bg }) { mut v =>
+        v.on_input() { move ev => match ev.kind {
+            .Text(t) => ui.Reply.Send(.Typed(t.len()))
+            .Key { key, .. } => if key is .Escape { ui.Reply.Send(.Quit) } else { .Pass }
+            _ => .Pass
+        } }
+        let at: u64 = 0
+        for row in 0..30u64 {
+            let end = std.bytes.find_byte(file, at, file.len(), '\n')
+            let line = std.text.from_utf8_slice(file[at..end]) ?? "?"
+            let _ = v.paint_text(line, ui.PaintText {
+                at: ui.Rect { x: 60.0, y: 8.0 + row.to_f32() * 20.0, w: 900.0, h: 20.0 }
+                color: ui.Color.from_rgb(0xabb2bf, 1.0), font: mono
+            })
+            if end >= file.len() { break }
+            at = end + 1
+        }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 60.0, y: 8.0, w: 2.0, h: 20.0 }, fill: ui.Color.from_rgb(0x528bff, 1.0) })
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        try {
+            let args = std.os.args()
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[0]))?
+            let st = State {}
+            let w = ui.Scene.open<Msg>(256, 900.0, 640.0)
+            let sh = ui.Window.open(900.0, 640.0, "lancet", ui.tokens.Theme.Dark, ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(900.0, 640.0) }.headless_mode(.Retina2x))
+            let kind = w.step_with(st, mut sh, ui.OutlineText {}, { s, mut v => draw(map.view_of(), s, mut v) })
+            let _ = sh.present_offscreen(mut w, kind, false)
+            let m = sh.font_metrics(13.0, ui.FACE_MONO)
+            if m is .Some(fm) { dbg(fm.ascent) }
+            dbg(sh.measure_text("MMMMMMMMMM", 13.0, ui.FACE_MONO, ""))
+            dbg(sh.measure_text("iiiiiiiiii", 13.0, ui.FACE_MONO, ""))
+            dbg(sh.screenshot(args[1]))
+            sh.close()
+            std.ReadMap.close(move map)?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io: $path"); 1 }
+            _ => 1
+        }
+    }
+}
