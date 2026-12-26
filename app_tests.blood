@@ -172,6 +172,24 @@ test "folders open and shut in the sidebar" {
     }
 }
 
+test "tabs leave room for the window buttons" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.txt", "one")?
+        std.sys.write_text("/b.txt", "two")?
+        let a = start()
+        let files = Files.new()
+        lancet.io.open(mut a, mut files, "/a.txt")
+        lancet.io.open(mut a, mut files, "/b.txt")
+        send(mut a, files, .Down { button: .Left, clicks: 1 }, 40.0, 14.0, ui.Mods {})
+        assert a.active == 1
+        send(mut a, files, .Down { button: .Left, clicks: 1 }, 100.0, 14.0, ui.Mods {})
+        assert a.active == 0
+        a.w = 300.0
+        assert a.frame().tabs.x + a.tab_w() * 2.0 <= 300.0
+        files.close()
+    }
+}
+
 test "saving writes the edited text and clears the dirty mark" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/a.txt", "hello")?

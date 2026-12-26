@@ -115,6 +115,7 @@ pub const STATUS_H: f32 = 24.0
 pub const ROW_H: f32 = 24.0
 pub const FIND_H: f32 = 38.0
 pub const TAB_W: f32 = 168.0
+pub const BUTTONS_W: f32 = 78.0
 pub const POPUP_W: f32 = 600.0
 pub const POPUP_ROWS: u64 = 12
 pub const BAR_W: f32 = 12.0
@@ -141,6 +142,7 @@ pub fn App.frame(a: App) -> Frame {
     let side = if a.side_on { a.side_w } else { 0.0 }
     let find = if !a.find.open { 0.0 } else if a.find.replacing { FIND_H * 2.0 } else { FIND_H }
     let top = TABS_H + find
+    let tabs = std.num.max(side, BUTTONS_W)
     let digits: u64 = 1
     if !a.tabs.is_empty() {
         let n = a.tabs[a.active].doc.buf.lines()
@@ -149,7 +151,7 @@ pub fn App.frame(a: App) -> Frame {
     let popup_w = std.num.min(POPUP_W, a.w - 40.0)
     let rows = std.num.min(a.palette.shown.len(), POPUP_ROWS)
     Frame {
-        side: box(0.0, 0.0, side, a.h - STATUS_H), tabs: box(side, 0.0, a.w - side, TABS_H), find: box(side, TABS_H, a.w - side, find)
+        side: box(0.0, 0.0, side, a.h - STATUS_H), tabs: box(tabs, 0.0, a.w - tabs, TABS_H), find: box(side, TABS_H, a.w - side, find)
         text: box(side, top, a.w - side, a.h - top - STATUS_H), status: box(0.0, a.h - STATUS_H, a.w, STATUS_H)
         gutter: std.f32.round(std.num.max(digits, 3).to_f32() * a.cell + 34.0)
         popup: box((a.w - popup_w) / 2.0, 60.0, popup_w, 44.0 + rows.to_f32() * ROW_H + (if rows > 0 { 8.0 } else { 0.0 }))
@@ -634,7 +636,7 @@ fn App.press(mut a: App, files: Files, x: f32, y: f32, clicks: u64, mods: ui.Mod
     a.drag = .Select { unit, base: if mods.shift { lancet.doc.Caret.at(c.anchor) } else { c } }
 }
 
-pub fn App.tab_w(a: App) -> f32 { std.num.min(TAB_W, (a.w - a.frame_side()) / std.num.max(a.tabs.len(), 1).to_f32()) }
+pub fn App.tab_w(a: App) -> f32 { std.num.min(TAB_W, a.frame().tabs.w / std.num.max(a.tabs.len(), 1).to_f32()) }
 fn App.frame_side(a: App) -> f32 { if a.side_on { a.side_w } else { 0.0 } }
 
 pub fn App.thumb(a: App) -> (f32, f32) {
