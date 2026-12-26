@@ -14,17 +14,22 @@ No Electron, no web view. One 2.5 MB file.
 
 | | Lancet | Zed 1.33 | VS Code 1.136 |
 |---|---:|---:|---:|
-| Open a 1 GB log | **0.24 s** | 23.5 s | 3.1 s |
-| Memory with that log open | **51 MB** | 3,134 MB | 2,145 MB |
-| Window on screen, 33 KB file | **0.15 s** | 0.25 s | 0.29 s |
-| Memory, 33 KB file | **53 MB** | 131 MB | 990 MB |
+| 1 GB log: window on screen | **0.18 s** | 1.1 s | 0.27 s |
+| 1 GB log: finished loading | **0.24 s** | 23.5 s | 3.1 s |
+| 1 GB log: processor time spent | **0.13 s** | 27 s | 8.3 s |
+| 1 GB log: memory | **51 MB** | 3,134 MB | 2,145 MB |
+| 33 KB file: window on screen | **0.15 s** | 0.25 s | 0.29 s |
+| 33 KB file: memory | **53 MB** | 131 MB | 990 MB |
 
-Apple M5 Pro, 24 GB, macOS 27.2, file already in the system cache, clean profiles without extensions.
+Apple M5 Pro, 24 GB, macOS 27.2, file already in the system cache, clean profiles without extensions, one to four runs
+each on an otherwise idle machine. On a busy one every number gets several times worse, Lancet's too.
 
-**What "open" means here.** For Lancet it is the time from launch to the first drawn frame with text. For Zed and
-VS Code it is the time until the app stops working hard (under 8% of one core for a second), because their first frame
-can't be timed from outside. They may show some text sooner than that.
-Memory is the footprint macOS reports for the whole process tree, three seconds after the app settles.
+**"Finished loading" is not "text on screen".** It is the moment the app stops working hard: under 8% of one core for a
+second. Zed shows the start of the file long before that, after roughly three seconds, and keeps loading behind it. By
+the same rule Lancet is done at 0.18 s; the table has the later moment when its first frame with text is drawn.
+
+Memory is the footprint macOS reports for the whole process tree, three seconds after the app settles. The numbers come
+from an earlier log of the same size with 8.6 million lines; the generator below writes 8.0 million.
 
 Run it yourself:
 
