@@ -64,7 +64,7 @@ swiftc -O compare/launch.swift -o launch
 
 ![Searching a 1 GB log](docs/big-file.png)
 
-![The terminal below a file with changes](docs/terminal.png)
+![The terminal below the text](docs/terminal.png)
 
 ## Shortcuts
 
