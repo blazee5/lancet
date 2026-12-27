@@ -1,11 +1,12 @@
 namespace lancet.shot
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc } {
         let args = std.os.args()
         let a = lancet.app.App.new(lancet.theme.default_dark())
         let files = lancet.app.Files.new()
         let links = lancet.serve.Links.new()
+        let term = lancet.shell.Shell.new()
         let shelf = lancet.io.find_themes(std.os.env("HOME") ?? "")
         let sh = ui.Window.open(a.w, a.h, "lancet", ui.tokens.Theme.Dark, ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(a.w, a.h) }.headless_mode(.Retina2x))
         let w = ui.Scene.open<lancet.app.Msg>(256, a.w, a.h)
@@ -19,6 +20,7 @@ pub fn main() -> u8 {
             } else if arg.starts_with("wait:") {
                 let until = std.perf.now_ns() + (std.num.parse_u64(arg[5..arg.len()]) ?? 0) * 1_000_000
                 while std.perf.now_ns() < until {
+                    let _ = lancet.shell.pump(mut a, mut term)
                     lancet.serve.attach(mut a, mut links)
                     lancet.serve.pump(mut a, files, mut links)
                     lancet.app.update(mut a, files, .Poll)
@@ -60,6 +62,7 @@ pub fn main() -> u8 {
                     _ => ()
                 }
             }
+            lancet.git.attach(mut a)
             while a.hunt.on { lancet.io.hunt(mut a, files) }
             while a.step(files) {}
         }
@@ -71,6 +74,7 @@ pub fn main() -> u8 {
         std.sys.Stdio.eprintln("frame ${ns / 1000} us, saved $ok")
         sh.close()
         links.close()
+        term.close()
         files.close()
         0
     }

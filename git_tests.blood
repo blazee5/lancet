@@ -1,0 +1,24 @@
+namespace lancet.git
+
+test "marks name added, changed and removed lines where they now stand" {
+    let old = "a\nb\nc\nd\ne\nf\n"
+    assert compare(old, old).is_empty()
+    assert compare(old, "a\nb\nnew\nc\nd\ne\nf\n") == [Mark { from: 2, to: 3, kind: .Added }]
+    assert compare(old, "a\nB\nc\nd\ne\nf\n") == [Mark { from: 1, to: 2, kind: .Changed }]
+    assert compare(old, "a\nb\nd\ne\nf\n") == [Mark { from: 2, to: 2, kind: .Removed }]
+    assert compare(old, "") == [Mark { from: 0, to: 0, kind: .Removed }]
+    assert compare("", "x\ny\n") == [Mark { from: 0, to: 2, kind: .Added }]
+    assert compare(old, "a\nb\nc\nd\nE\nf\ng\n") == [Mark { from: 4, to: 5, kind: .Changed }, Mark { from: 6, to: 7, kind: .Added }]
+}
+
+test "the branch comes from HEAD, a detached HEAD shows its commit" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/.git")?
+        std.sys.write_text("/r/.git/HEAD", "ref: refs/heads/feature/x\n")?
+        assert branch_of("/r") == "feature/x"
+        std.sys.write_text("/r/.git/HEAD", "0123456789abcdef\n")?
+        assert branch_of("/r") == "0123456"
+        assert home_of("/r/deep/er/f.txt") == "/r"
+        assert home_of("/elsewhere/f.txt") == ""
+    }
+}

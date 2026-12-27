@@ -32,6 +32,7 @@ test "every place on screen maps back to itself, wrapped or not" {
     for i in 0..60 { text.push("line $i ${"word\tя ".repeat(i % 23)}\n") }
     for wrap in [false, true] {
         let (a, files) = wide(text, wrap)
+        let seen: u64 = 0
         for _ in 0..12 {
             a.scroll_rows(files, 3.7)
             for s in a.shown(files) {
@@ -40,12 +41,15 @@ test "every place on screen maps back to itself, wrapped or not" {
                 let at = start
                 while at < end {
                     let (x, y) = a.spot(files, at)
-                    if y > 40.0 && y < a.h && x < a.w || wrap { assert a.offset_at(files, x + 1.0, y + 3.0) == at || y < TABS_H }
+                    if y >= TABS_H && y < a.h - STATUS_H && (wrap || x < a.w) {
+                        seen += if a.offset_at(files, x + 1.0, y + 3.0) == at { 1 } else { 1_000_000 }
+                    }
                     at = a.tabs[0].doc.next_char(text, at)
                 }
             }
         }
         files.close()
+        assert seen > 1000 && seen < 1_000_000
     }
 }
 

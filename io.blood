@@ -67,6 +67,7 @@ pub fn write(mut a: lancet.app.App, files: lancet.app.Files, ix: u64) -> bool ne
         a.tabs[ix].doc.mark_saved()
         a.tabs[ix].disk_ns = std.sys.Fs.stat(path)?.modified.ns.to_u64()
         a.tabs[ix].stale = false
+        a.tabs[ix].tracked = false
         a.note = "Saved ${a.tabs[ix].name}"
         true
     } catch { std.sys.IoError { path, .. } => { a.note = "Can't save $path"; false } }
@@ -97,6 +98,7 @@ pub fn close(mut a: lancet.app.App, mut files: lancet.app.Files, ix: u64) {
 
 pub fn check_disk(mut a: lancet.app.App, mut files: lancet.app.Files) needs { std.sys.Fs } {
     for i in 0..a.tabs.len() {
+        a.tabs[i].tracked = false
         if a.tabs[i].path.is_empty() { continue }
         let st = std.sys.Fs.stat(a.tabs[i].path) catch { std.sys.IoError { .. } => continue }
         if st.modified.ns.to_u64() == a.tabs[i].disk_ns { continue }

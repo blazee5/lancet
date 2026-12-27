@@ -1,5 +1,5 @@
 namespace lancet.live
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } { lancet.run(.Some(std.os.env("LANCET_SHOT") ?? "lancet-live.png")) }
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, pty.PtySys, std.os.Libc } { lancet.run(.Some(std.os.env("LANCET_SHOT") ?? "lancet-live.png")) }
 }

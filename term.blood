@@ -1,0 +1,221 @@
+namespace lancet.app
+
+pub const TERM_MIN: f32 = 80.0
+const PAD: f32 = 8.0
+
+pub struct Term {
+    pub open: bool = false
+    pub h: f32 = 260.0
+    pub screen: Vec<vt.Terminal> = []
+    pub out: Vec<u8> = []
+    pub from: Option<vt.AbsPoint> = .None
+    pub rest: f32 = 0.0
+    pub dark: Option<bool> = .None
+}
+
+fn mods_of(m: ui.Mods) -> vt.KeyMods { vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: m.ctrl, super_key: m.cmd } }
+
+pub fn App.term_size(a: App) -> (u64, u64) {
+    let r = a.frame().term
+    let rows = ((r.h - PAD * 2.0) / a.line_h()).to_u64()
+    let cols = ((r.w - PAD * 2.0) / a.cell).to_u64()
+    (std.num.clamp(rows, 2, 400), std.num.clamp(cols, 10, 600))
+}
+
+pub fn App.term_origin(a: App) -> (f32, f32) {
+    let r = a.frame().term
+    (r.x + PAD, r.y + PAD)
+}
+
+fn App.toggle_term(mut a: App) {
+    if a.term.open && a.focus is .Terminal {
+        a.term.open = false
+        a.focus = .Text
+        return
+    }
+    a.term.open = true
+    a.focus = .Terminal
+    a.hush()
+}
+
+pub fn App.term_gone(mut a: App) {
+    a.term = Term { h: a.term.h }
+    if a.focus is .Terminal { a.focus = .Text }
+}
+
+pub fn App.term_ink(a: App, n: u8) -> Option<ui.Color> {
+    let t = a.theme
+    let soft = ui.Color.mix_srgb(t.bg, t.fg, 0.25)
+    let dim = ui.Color.mix_srgb(t.bg, t.fg, 0.5)
+    match n % 8 {
+        _ if n >= 16 => .None
+        0 => .Some(if n == 0 { soft } else { dim })
+        1 => .Some(t.error)
+        2 => .Some(t.tones[14])
+        3 => .Some(t.warning)
+        4 => .Some(t.tones[7])
+        5 => .Some(t.tones[8])
+        6 => .Some(t.tones[6])
+        _ => .Some(t.fg)
+    }
+}
+
+pub fn App.term_dress(mut a: App) {
+    if a.term.screen.is_empty() || a.term.dark == .Some(a.theme.dark) { return }
+    a.term.dark = .Some(a.theme.dark)
+    let p = vt.Palette.default_dark()
+    if !a.theme.dark {
+        p.base_bg = vt.Rgb { r: 255, g: 255, b: 255 }
+        p.base_fg = vt.Rgb { r: 40, g: 40, b: 40 }
+    }
+    a.term.screen[0].set_palette(move p)
+    a.term.screen[0].set_color_scheme(if a.theme.dark { .Dark } else { .Light })
+}
+
+fn App.term_write(mut a: App, bytes: [u8]) {
+    if !a.term.screen.is_empty() {
+        a.term.screen[0].clear_selection()
+        a.term.screen[0].scroll(.Bottom)
+    }
+    a.term.out.push_bytes(bytes)
+    a.blink = 0
+}
+
+pub fn App.term_paste(mut a: App, text: str) {
+    let bytes = if a.term.screen.get_view(0) is .Some(s) { s.encode_paste(text) } else { return }
+    a.term_write(bytes)
+}
+
+fn App.term_key(mut a: App, files: Files, key: ui.KeyIn, mods: ui.Mods) {
+    let bound = lancet.keys.find(a.bindings, key, mods)
+    if mods.cmd || bound == .Some(.Terminal) {
+        if bound is .Some(c) {
+            if c is .Copy { a.term_copy() } else if c is .Paste { a.effects.push(.Paste) } else { a.run(files, c) }
+        }
+        return
+    }
+    let k: vt.Key = match key {
+        .Enter => .Enter
+        .Tab => .Tab
+        .Escape => .Escape
+        .Backspace => .Backspace
+        .Delete => .Delete
+        .Insert => .Insert
+        .Home => .Home
+        .End => .End
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Left => .Left
+        .Right => .Right
+        .Up => .Up
+        .Down => .Down
+        .F { n } => .F(n)
+        .Space => .Char(' ')
+        .Char { .. } => {
+            if !mods.ctrl { return }
+            let plain = lancet.keys.plain(key)
+            if plain is .Char { ch } { .Char(ch) } else { return }
+        }
+        .Hotkey { .. } => return
+    }
+    let text = if key is .Space && !mods.ctrl { " " } else { "" }
+    let bytes = if a.term.screen.get_view(0) is .Some(s) { s.encode_key(vt.KeyEvent { key: k, mods: mods_of(mods), text }, .Both) } else { return }
+    a.term_write(bytes)
+}
+
+fn App.term_copy(mut a: App) {
+    if a.term.screen.get_view(0) is .Some(s) {
+        let text = s.selected_text()
+        if !text.is_empty() { a.effects.push(.Copy { text }) }
+    }
+}
+
+fn App.term_cell(a: App, x: f32, y: f32) -> (u64, u64) {
+    let (ox, oy) = a.term_origin()
+    let (rows, cols) = a.term_size()
+    (std.num.min((std.num.max(y - oy, 0.0) / a.line_h()).to_u64(), rows - 1), std.num.min((std.num.max(x - ox, 0.0) / a.cell).to_u64(), cols - 1))
+}
+
+fn App.term_mouse(mut a: App, x: f32, y: f32, button: vt.MouseButton, action: vt.MouseAction, mods: ui.Mods) -> bool {
+    let (row, col) = a.term_cell(x, y)
+    let .Some(s) = a.term.screen.get_view(0) else { return false }
+    if s.modes.mouse_tracking is .None || mods.shift { return false }
+    a.term.out.push_bytes(s.encode_mouse(vt.MouseEvent { button, action, mods: mods_of(mods), col, row }))
+    true
+}
+
+fn App.term_point(a: App, x: f32, y: f32) -> Option<vt.AbsPoint> {
+    let (row, col) = a.term_cell(x, y)
+    let .Some(s) = a.term.screen.get_view(0) else { return .None }
+    .Some(vt.AbsPoint { abs_row: if s.modes.screen is .Primary { s.primary.viewport_abs_row(row) } else { s.alt.viewport_abs_row(row) }, col })
+}
+
+pub fn glyph(t: vt.Terminal, row: u64, col: u64) -> str {
+    let s = t.grapheme_at(row, col)
+    let n = t.cell(row, col).codepoint()
+    if s.is_empty() && n > 32 { std.text.push_scalar(mut s, n) }
+    s
+}
+
+fn App.term_solid(a: App, row: u64, col: u64) -> bool { !glyph(a.term.screen[0], row, col).is_empty() }
+
+fn App.term_press(mut a: App, x: f32, y: f32, clicks: u64, mods: ui.Mods) {
+    a.focus = .Terminal
+    a.blink = 0
+    a.drag = .Term
+    if a.term.screen.is_empty() { return }
+    if a.term_mouse(x, y, .Left, .Press, mods) { a.term.from = .None; return }
+    a.term.from = a.term_point(x, y)
+    a.term.screen[0].clear_selection()
+    let .Some(p) = a.term.from else { return }
+    if clicks < 2 { return }
+    let (row, _) = a.term_cell(x, y)
+    let last = a.term.screen[0].cols() - 1
+    let lo = if clicks == 2 { p.col } else { 0 }
+    let hi = if clicks == 2 { p.col } else { last }
+    if clicks == 2 && a.term_solid(row, p.col) {
+        while lo > 0 && a.term_solid(row, lo - 1) { lo -= 1 }
+        while hi < last && a.term_solid(row, hi + 1) { hi += 1 }
+    }
+    a.term.from = .None
+    a.term.screen[0].set_selection(vt.Selection { anchor: vt.AbsPoint { col: lo, ..p }, focus: vt.AbsPoint { col: hi, ..p }, kind: .Char })
+}
+
+fn App.term_drag(mut a: App, x: f32, y: f32) {
+    let .Some(p) = a.term_point(x, y) else { return }
+    let .Some(from) = a.term.from else {
+        let _ = a.term_mouse(x, y, .Left, .Move, ui.Mods {})
+        return
+    }
+    if p != from { a.term.screen[0].set_selection(vt.Selection { anchor: from, focus: p, kind: .Char }) }
+}
+
+pub fn App.term_marked(a: App, row: u64) -> Option<(u64, u64)> {
+    let .Some(s) = a.term.screen.get_view(0) else { return .None }
+    let .Some(sel) = s.selection() else { return .None }
+    let (lo, hi) = sel.ordered()
+    let n = if s.modes.screen is .Primary { s.primary.viewport_abs_row(row) } else { s.alt.viewport_abs_row(row) }
+    if n < lo.abs_row || n > hi.abs_row { return .None }
+    .Some((if n == lo.abs_row { lo.col } else { 0 }, if n == hi.abs_row { hi.col } else { s.cols() }))
+}
+
+fn App.term_wheel(mut a: App, x: f32, y: f32, dy: f32) {
+    a.term.rest += dy / a.line_h()
+    let n = a.term.rest.to_i64()
+    a.term.rest -= n.to_f32()
+    if n == 0 { return }
+    let up = n < 0
+    let count = if up { 0 - n } else { n }
+    if a.term.screen.get_view(0) is .Some(s) {
+        if !(s.modes.mouse_tracking is .None) {
+            for _ in 0..count { let _ = a.term_mouse(x, y, if up { .WheelUp } else { .WheelDown }, .Press, ui.Mods {}) }
+            return
+        }
+        if s.modes.screen is .Alternate {
+            let bytes = s.encode_key(vt.KeyEvent { key: if up { .Up } else { .Down } }, .None)
+            for _ in 0..count { a.term.out.push_bytes(bytes) }
+            return
+        }
+    }
+    if !a.term.screen.is_empty() { a.term.screen[0].scroll(.Delta(n)) }
+}

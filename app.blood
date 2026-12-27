@@ -33,16 +33,21 @@ pub struct Tab {
     pub settled: u64 = 0
     pub quiet: u64 = 0
     pub length: u64 = 0
+    pub tracked: bool = false
+    pub base: Option<str> = .None
+    pub branch: str = ""
+    pub marks: Vec<lancet.git.Mark> = []
+    pub compared: u64 = 0
 }
 
 @derive(Copy, Eq)
-pub enum Focus { Text, Find, Replace, Palette }
+pub enum Focus { Text, Find, Replace, Palette, Terminal }
 
 @derive(Copy, Eq)
 pub enum Unit { Char, Word, Line }
 
 @derive(Copy, Eq)
-pub enum Drag { Idle, Select { unit: Unit, base: lancet.doc.Caret }, Bar { grab: f32 }, Side }
+pub enum Drag { Idle, Select { unit: Unit, base: lancet.doc.Caret }, Bar { grab: f32 }, Side, Term, TermEdge }
 
 pub struct Find {
     pub open: bool = false
@@ -123,10 +128,11 @@ pub struct App {
     pub heard: bool = false
     pub hunt: Hunt = Hunt {}
     pub theme_path: str = ""
+    pub term: Term = Term {}
     pub wrap: bool = false
 }
 
-pub enum Msg { Input(ui.InputEvent), Info(ui.WindowInfo), Blink, Close, Poll, Rest }
+pub enum Msg { Input(ui.InputEvent), Info(ui.WindowInfo), Output, Blink, Close, Poll, Rest }
 
 enum Act {
     Move { m: lancet.doc.Motion, extend: bool }, Delete(lancet.doc.Motion), Type(str), Paste(str), Newline, Tab, Outdent
@@ -155,7 +161,7 @@ pub fn App.new(theme: lancet.theme.Theme) -> App {
     }
 }
 
-pub struct Frame { pub side: ui.Rect, pub tabs: ui.Rect, pub find: ui.Rect, pub text: ui.Rect, pub status: ui.Rect, pub gutter: f32, pub popup: ui.Rect }
+pub struct Frame { pub side: ui.Rect, pub tabs: ui.Rect, pub find: ui.Rect, pub text: ui.Rect, pub status: ui.Rect, pub gutter: f32, pub popup: ui.Rect, pub term: ui.Rect }
 
 fn box(x: f32, y: f32, w: f32, h: f32) -> ui.Rect { ui.Rect { x, y, w: std.num.max(w, 0.0), h: std.num.max(h, 0.0) } }
 
@@ -167,6 +173,7 @@ pub fn App.frame(a: App) -> Frame {
     let side = if a.side_on { a.side_w } else { 0.0 }
     let find = if !a.find.open { 0.0 } else if a.find.replacing { FIND_H * 2.0 } else { FIND_H }
     let top = TABS_H + find
+    let term = if a.term.open { std.num.max(std.num.min(a.term.h, a.h - top - STATUS_H - 60.0), 0.0) } else { 0.0 }
     let tabs = std.num.max(side, BUTTONS_W)
     let digits: u64 = 1
     if !a.tabs.is_empty() {
@@ -178,7 +185,8 @@ pub fn App.frame(a: App) -> Frame {
     if a.palette.mode is .Places | .Search { popup_w = std.num.min(POPUP_W * 1.6, a.w - 40.0) }
     Frame {
         side: box(0.0, 0.0, side, a.h - STATUS_H), tabs: box(tabs, 0.0, a.w - tabs, TABS_H), find: box(side, TABS_H, a.w - side, find)
-        text: box(side, top, a.w - side, a.h - top - STATUS_H), status: box(0.0, a.h - STATUS_H, a.w, STATUS_H)
+        text: box(side, top, a.w - side, a.h - top - STATUS_H - term), status: box(0.0, a.h - STATUS_H, a.w, STATUS_H)
+        term: box(side, a.h - STATUS_H - term, a.w - side, term)
         gutter: std.f32.round(std.num.max(digits, 3).to_f32() * a.cell + 34.0)
         popup: box((a.w - popup_w) / 2.0, 60.0, popup_w, 44.0 + rows.to_f32() * ROW_H + (if rows > 0 { 8.0 } else { 0.0 }))
     }
@@ -217,6 +225,7 @@ fn App.act(mut a: App, files: Files, what: Act) {
         return
     }
     match a.focus {
+        .Terminal => ()
         .Text => {
             if a.tabs.is_empty() { return }
             act(mut a.tabs[a.active].doc, files.view(a.active), what, false)
@@ -237,6 +246,7 @@ fn App.act(mut a: App, files: Files, what: Act) {
 
 fn App.take_copy(mut a: App, files: Files, cut: bool) {
     let bytes: Vec<u8> = match a.focus {
+        .Terminal => return
         .Text => {
             if a.tabs.is_empty() { return }
             let orig = files.view(a.active)
@@ -251,7 +261,9 @@ fn App.take_copy(mut a: App, files: Files, cut: bool) {
     a.effects.push(.Copy { text: std.text.from_utf8(bytes) ?? "" })
 }
 
-pub fn App.pasted(mut a: App, files: Files, move text: str) { a.act(files, .Paste(text.replace("\r\n", "\n"))) }
+pub fn App.pasted(mut a: App, files: Files, move text: str) {
+    if a.focus is .Terminal { a.term_paste(text); return }
+    a.act(files, .Paste(text.replace("\r\n", "\n"))) }
 
 pub fn App.after(mut a: App, files: Files, show: bool) {
     let orig = files.view(a.active)
@@ -323,6 +335,7 @@ pub fn App.run(mut a: App, files: Files, c: lancet.keys.Command) {
         }
         .ZoomIn => { a.font_pt = std.num.min(a.font_pt + 1.0, 40.0); return }
         .ZoomOut => { a.font_pt = std.num.max(a.font_pt - 1.0, 7.0); return }
+        .Terminal => { a.toggle_term(); return }
         .ZoomReset => { a.font_pt = 13.0; return }
         .Wrap => {
             a.wrap = !a.wrap
@@ -673,6 +686,10 @@ fn App.press(mut a: App, files: Files, x: f32, y: f32, clicks: u64, mods: ui.Mod
         if x > f.tabs.x + (k + 1).to_f32() * a.tab_w() - 26.0 { a.effects.push(.Close { ix: k }) } else { a.select_tab(files, k) }
         return
     }
+    if a.term.open && x >= f.term.x && y >= f.term.y - 3.0 && y < f.term.y + f.term.h {
+        if y < f.term.y + 4.0 { a.drag = .TermEdge } else { a.term_press(x, y, clicks, mods) }
+        return
+    }
     if inside(f.find, x, y) { a.press_find(files, x - f.find.x, y - f.find.y); return }
     if a.tabs.is_empty() || !inside(f.text, x, y) { return }
     a.focus = .Text
@@ -778,6 +795,8 @@ fn App.moved(mut a: App, files: Files, x: f32, y: f32) {
     a.hover_y = y
     match a.drag {
         .Idle => a.hovered(files)
+        .Term => a.term_drag(x, y)
+        .TermEdge => a.term.h = std.num.clamp(a.h - STATUS_H - y, TERM_MIN, std.num.max(a.h - 200.0, TERM_MIN))
         .Side => a.side_w = std.num.max(std.num.min(x, a.w - 300.0), 140.0)
         .Bar { grab } => a.drag_bar(y, grab)
         .Select { unit, base } => {
@@ -807,6 +826,7 @@ fn App.wheel(mut a: App, files: Files, x: f32, y: f32, dx: f32, dy: f32, precise
         a.tree_scroll = std.num.max(std.num.min(a.tree_scroll + dy * k, most), 0.0)
         return
     }
+    if a.term.open && inside(f.term, x, y) { a.term_wheel(x, y, dy * k); return }
     if a.tabs.is_empty() { return }
     if std.f32.abs(dy) >= std.f32.abs(dx) {
         a.scroll_rows(files, (dy * k / a.line_h()).to_f64())
@@ -817,6 +837,7 @@ fn App.wheel(mut a: App, files: Files, x: f32, y: f32, dx: f32, dy: f32, precise
 
 fn App.key(mut a: App, files: Files, key: ui.KeyIn, mods: ui.Mods) {
     a.composing = ""
+    if a.focus is .Terminal { a.term_key(files, key, mods); return }
     if a.choice_key(files, key, mods) { return }
     if a.tip.open && !(a.tip.call && !(key is .Escape)) {
         a.tip = Tip {}
@@ -907,6 +928,7 @@ pub fn update(mut a: App, files: Files, move m: Msg) {
         }
         .Blink => a.blink += 1
         .Close => a.effects.push(.Quit)
+        .Output => ()
         .Poll => a.sync(files, false)
         .Rest => { a.rest_at = 0; a.rested(files) }
         .Input(ev) => {
@@ -917,10 +939,13 @@ pub fn update(mut a: App, files: Files, move m: Msg) {
                     a.rest_at = ev.time_ns + REST_NS
                     a.moved(files, ev.x, ev.y)
                 }
-                .Up { .. } | .Cancel => a.drag = .Idle
+                .Up { .. } | .Cancel => {
+                    if a.drag is .Term { if a.term.from.is_none() { let _ = a.term_mouse(ev.x, ev.y, .Left, .Release, ev.mods) } }
+                    a.drag = .Idle
+                }
                 .Wheel { dx, dy, precise } => a.wheel(files, ev.x, ev.y, dx, dy, precise)
                 .Key { key, .. } => a.key(files, key, ev.mods)
-                .Text { text } => { a.composing = ""; a.act(files, .Type(text)) }
+                .Text { text } => { a.composing = ""; if a.focus is .Terminal { a.term_write(text) } else { a.act(files, .Type(text)) } }
                 .Composing { text, .. } => { a.composing = text.clone(); a.blink = 0 }
                 _ => ()
             }
@@ -935,6 +960,7 @@ pub fn App.step(mut a: App, files: Files) -> bool {
     if a.tabs.is_empty() { return false }
     a.fit_wrap()
     let more = a.scan(files)
+    lancet.git.refresh(mut a.tabs[a.active], files.view(a.active), false)
     let bottom = a.tabs[a.active].scroll.to_u64() + a.rows() + 1
     let t = a.active
     a.tabs[t].reach(files.view(t), bottom)

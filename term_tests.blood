@@ -1,0 +1,57 @@
+namespace lancet.app
+
+fn panel() -> (App, Files) {
+    let a = start()
+    let files = Files.new()
+    a.term.open = true
+    a.focus = .Terminal
+    let (rows, cols) = a.term_size()
+    a.term.screen = [vt.Terminal.new(rows, cols)]
+    (a, move files)
+}
+
+fn typed(mut a: App) -> str { std.text.from_utf8(std.mem.take(mut a.term.out)) ?? "?" }
+
+test "keys reach the program the way a terminal sends them" {
+    let (a, files) = panel()
+    press_key(mut a, files, "enter")
+    press_key(mut a, files, "tab")
+    press_key(mut a, files, "up")
+    press_key(mut a, files, "ctrl+c")
+    press_key(mut a, files, "ctrl+r")
+    press_key(mut a, files, "backspace")
+    assert typed(mut a) == "\r\t\x1b[A\x03\x12\x7f"
+    a.term_paste("one\ntwo")
+    assert typed(mut a) == "one\rtwo"
+    a.term.screen[0].feed("\x1b[?2004h")
+    a.term_paste("one\ntwo")
+    assert typed(mut a) == "\x1b[200~one\ntwo\x1b[201~"
+    files.close()
+}
+
+test "a drag selects, a double click takes the word, and copy gives that text" {
+    let (a, files) = panel()
+    a.term.screen[0].feed("hello brave world\r\nsecond")
+    let (x, y) = a.term_origin()
+    a.term_press(x + a.cell * 7.5, y + 3.0, 2, ui.Mods {})
+    assert a.term.screen[0].selected_text() == "brave"
+    a.term_press(x + 1.0, y + 3.0, 1, ui.Mods {})
+    assert a.term.screen[0].selected_text() == ""
+    a.term_drag(x + a.cell * 2.5, y + a.line_h() + 3.0)
+    assert a.term.screen[0].selected_text() == "hello brave world\nsec"
+    assert a.term_marked(1) == .Some((0, 2)) && a.term_marked(2) == .None
+    files.close()
+}
+
+test "the shortcut opens, focuses, then hides the terminal" {
+    let a = start()
+    let files = Files.new()
+    press_key(mut a, files, "ctrl+`")
+    assert a.term.open && a.focus is .Terminal
+    a.focus = .Text
+    press_key(mut a, files, "ctrl+`")
+    assert a.term.open && a.focus is .Terminal
+    press_key(mut a, files, "ctrl+`")
+    assert !a.term.open && a.focus is .Text
+    files.close()
+}

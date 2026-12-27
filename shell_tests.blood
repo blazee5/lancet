@@ -1,0 +1,31 @@
+namespace lancet.shell
+
+test "a real shell runs, answers, follows the panel size and leaves" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let a = lancet.app.App.new(lancet.theme.default_dark())
+        let s = Shell.new()
+        a.term.open = true
+        let seen = ""
+        for step in 0..400 {
+            let _ = pump(mut a, mut s)
+            if step == 20 { a.term.out.push_str("stty size; echo a$$((40+2))b\r") }
+            std.sys.Clock.sleep(std.time.millis(10))
+            if a.term.screen.is_empty() { break }
+            seen = vt.format_terminal_plain(a.term.screen[0], 50)
+            if seen.contains("a42b") { break }
+        }
+        let (rows, cols) = a.term_size()
+        let fits = seen.contains("$rows $cols")
+        a.term.out.push_str("exit\r")
+        for _ in 0..300 {
+            let _ = pump(mut a, mut s)
+            if !a.term.open { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let gone = s.fd().is_none() && !a.term.open
+        s.close()
+        assert seen.contains("a42b")
+        assert fits
+        assert gone
+    }
+}

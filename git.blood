@@ -1,0 +1,97 @@
+namespace lancet.git
+
+@derive(Copy, Eq)
+pub enum Kind { Added, Changed, Removed }
+
+@derive(Copy, Eq)
+pub struct Mark { pub from: u64, pub to: u64, pub kind: Kind }
+
+const MOST: u64 = 1_048_576
+const PATIENCE_NS: u64 = 2_000_000_000
+
+pub fn compare(old: [u8], new: [u8]) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let lost: u64 = 0
+    let won: u64 = 0
+    let at: u64 = 0
+    for e in diff.diff_lines(old, new) {
+        if e.op is .Equal {
+            close(mut out, at, lost, won)
+            at = e.b_start + e.b_len
+            lost = 0
+            won = 0
+            continue
+        }
+        lost += e.a_len
+        won += e.b_len
+    }
+    close(mut out, at, lost, won)
+    out
+}
+
+fn close(mut out: Vec<Mark>, at: u64, lost: u64, won: u64) {
+    if won > 0 { out.push(Mark { from: at, to: at + won, kind: if lost > 0 { .Changed } else { .Added } }) } else if lost > 0 { out.push(Mark { from: at, to: at, kind: .Removed }) }
+}
+
+fn home_of(path: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? "/"
+    for _ in 0..40 {
+        if std.sys.Fs.exists(std.path.join(dir, ".git")) catch { std.sys.IoError { .. } => false } { return dir }
+        if dir == "/" { return "" }
+        dir = std.path.parent(dir) ?? "/"
+    }
+    ""
+}
+
+fn read(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+}
+
+pub fn branch_of(home: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.join(home, ".git")
+    let link = read(dir)
+    if link.starts_with("gitdir:") { dir = std.path.join(home, link[7..link.len()].trim()) }
+    let head = read(std.path.join(dir, "HEAD")).trim()
+    if head.starts_with("ref: refs/heads/") { head[16..head.len()].clone() } else { head[0..std.num.min(head.len(), 7)].clone() }
+}
+
+pub fn attach(mut a: lancet.app.App) needs { std.sys.Fs, std.sys.Process } {
+    if a.focus is .Terminal {
+        for t in mut a.tabs { t.tracked = false }
+        return
+    }
+    if a.tabs.is_empty() { return }
+    let i = a.active
+    if a.tabs[i].tracked || a.tabs[i].path.is_empty() { return }
+    a.tabs[i].tracked = true
+    a.tabs[i].base = .None
+    a.tabs[i].marks.clear()
+    a.tabs[i].branch = ""
+    let path = a.tabs[i].path.clone()
+    let home = home_of(path)
+    if home.is_empty() { return }
+    a.tabs[i].branch = branch_of(home)
+    if a.tabs[i].doc.buf.len() > MOST { return }
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.args = ["-C", std.path.parent(path) ?? "/", "show", "HEAD:./${std.path.file_name(path) ?? ""}"]
+    cmd.timeout_ns = PATIENCE_NS
+    cmd.stderr = .Null
+    let got = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+    if got.status != (std.sys.Exit.Code { code: 0 }) { return }
+    a.tabs[i].base = .Some(got.stdout.clone())
+    refresh(mut a.tabs[i], [], true)
+}
+
+pub fn refresh(mut t: lancet.app.Tab, orig: [u8], first: bool) {
+    if first { t.compared = std.u64.MAX; return }
+    let .Some(base) = t.base else { return }
+    if t.compared == t.doc.version { return }
+    t.compared = t.doc.version
+    if t.doc.buf.len() > MOST { t.marks.clear(); return }
+    let now: Vec<u8> = []
+    t.doc.buf.read(orig, 0, t.doc.buf.len(), mut now)
+    t.marks = compare(base, now)
+}

@@ -1,0 +1,78 @@
+namespace lancet.shell
+
+pub linear struct Shell { priv kids: Vec<pty.Pty>, priv size: (u64, u64) }
+
+const TURNS: u64 = 64
+
+pub fn Shell.new() -> Shell { Shell { kids: Vec.new_linear(), size: (0, 0) } }
+
+pub fn Shell.close(move s: Shell) needs { pty.PtySys, std.os.Libc } {
+    let Shell { kids, size: _ } = move s
+    Vec.drain_with(move kids) { move p => { let _ = pty.Pty.kill_and_close(move p) } }
+}
+
+fn Shell.end(mut s: Shell) needs { pty.PtySys, std.os.Libc } {
+    if s.kids.try_remove(0) is .Some(p) { let _ = pty.Pty.kill_and_close(move p) }
+}
+
+pub fn Shell.fd(s: Shell) -> Option<i32> { if s.kids.is_empty_linear() { .None } else { s.kids[0].wait_handle().as_raw_fd() } }
+
+fn start(mut a: lancet.app.App, mut s: Shell) needs { std.sys.Env, pty.PtySys, std.os.Libc } {
+    let (rows, cols) = a.term_size()
+    let home = std.os.env("HOME") ?? "/"
+    let near = if a.tabs.is_empty() { "" } else { std.path.parent(a.tabs[a.active].path) ?? "" }
+    let cwd = if !a.root.is_empty() { a.root.clone() } else if !near.is_empty() { near } else { home }
+    let env: pty.EnvPolicy = .Overlay { set: [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "Lancet")], unset: [] }
+    let size = pty.WinSize.new(rows.to_u16(), cols.to_u16())
+    let kid = pty.Pty.spawn(std.os.env("SHELL") ?? "/bin/zsh", ["-l"], pty.SpawnOptions { cwd, env, size }) catch { std.sys.IoError { path, .. } => {
+        a.term_gone()
+        a.note = "Can't start $path"
+        return
+    } }
+    s.kids.push_linear(move kid)
+    s.size = (rows, cols)
+    a.term.screen = [vt.Terminal.new(rows, cols)]
+}
+
+pub fn pump(mut a: lancet.app.App, mut s: Shell) -> bool needs { std.sys.Env, pty.PtySys, std.os.Libc } {
+    if s.kids.is_empty_linear() {
+        if !a.term.open { return false }
+        start(mut a, mut s)
+        if s.kids.is_empty_linear() { return true }
+    }
+    a.term_dress()
+    let (rows, cols) = a.term_size()
+    if a.term.open && s.size != (rows, cols) {
+        s.size = (rows, cols)
+        a.term.screen[0].resize(rows, cols)
+        let _ = try s.kids[0].resize(pty.WinSize.new(rows.to_u16(), cols.to_u16()))
+    }
+    let got = std.bytes.Bytes.new()
+    let alive = true
+    for _ in 0..TURNS {
+        let n = s.kids[0].read_within(mut got, std.time.millis(0)) catch {
+            std.sys.IoError { kind, .. } => {
+                alive = kind is .TimedOut | .WouldBlock
+                break
+            }
+        }
+        if n == 0 { alive = false; break }
+    }
+    if got.len() > 0 { a.term.screen[0].feed(got.view_of()) }
+    let events: Vec<vt.Event> = []
+    a.term.screen[0].drain_events(mut events)
+    for e in events { if e is .Reply(bytes) { a.term.out.push_bytes(bytes) } }
+    while alive && !a.term.out.is_empty() {
+        let n = s.kids[0].write_some(a.term.out) catch { std.sys.IoError { kind, .. } => {
+            alive = kind is .WouldBlock
+            break
+        } }
+        a.term.out.consume(n)
+    }
+    if !alive {
+        s.end()
+        a.term_gone()
+        return true
+    }
+    got.len() > 0
+}
