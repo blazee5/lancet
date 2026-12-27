@@ -524,7 +524,7 @@ fn terminal(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
             let wide: f32 = if cell.width() is .Wide { 2.0 } else { 1.0 }
             if marked is .Some((lo, hi)) { if c >= lo && c <= hi { back = a.theme.selection } }
             if back != a.theme.bg { rect(mut v, x, y, a.cell * wide + 0.5, lh, back, 0.0) }
-            if style.has_attr(vt.ATTR_UNDERLINE) { rect(mut v, x, y + lh - 2.0, a.cell * wide, 1.0, ink, 0.0) }
+            if !(style.underline() is .None) { rect(mut v, x, y + lh - 2.0, a.cell * wide, 1.0, ink, 0.0) }
             let s = lancet.app.glyph(t, n, c)
             let solid = s.len() == 1 && s != " "
             if !run.is_empty() && (!solid || ink != run_color) { put(mut v, std.mem.take(mut run), run_x, y, lh, run_color, ui.Font.sized(a.font_pt, run_face)) }

@@ -12,8 +12,8 @@ pub enum Command {
 
 pub struct Binding { pub id: str, pub title: str, pub keys: str, pub run: Command, pub key: ui.KeyIn, pub mods: ui.Mods }
 
-const RU: str = "йцукенгшщзхъфывапролджэячсмитьбю"
-const EN: str = "qwertyuiop[]asdfghjkl;'zxcvbnm,."
+const RU: str = "йцукенгшщзхъфывапролджэячсмитьбюё"
+const EN: str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`"
 
 pub fn plain(key: ui.KeyIn) -> ui.KeyIn {
     let .Char { ch } = key else { return key }

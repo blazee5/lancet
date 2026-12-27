@@ -55,3 +55,14 @@ test "the shortcut opens, focuses, then hides the terminal" {
     assert !a.term.open && a.focus is .Text
     files.close()
 }
+
+test "the terminal shortcut works in a Russian layout" {
+    let a = start()
+    let files = Files.new()
+    send(mut a, files, .Key { key: .Char { ch: 0x451 }, repeat: false }, 0.0, 0.0, ui.Mods { ctrl: true })
+    assert a.term.open
+    a.term.screen = [vt.Terminal.new(5, 20)]
+    send(mut a, files, .Key { key: .Char { ch: 0x441 }, repeat: false }, 0.0, 0.0, ui.Mods { ctrl: true })
+    assert typed(mut a) == "\x03"
+    files.close()
+}
