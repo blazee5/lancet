@@ -24,6 +24,7 @@ pub fn load(path: str) -> Session needs { std.sys.Fs } {
 }
 
 pub fn dress(mut a: lancet.app.App, s: Session) needs { std.sys.Fs } {
+    a.wrap = s.wrap
     a.font_pt = std.num.clamp(s.font_pt, 7.0, 40.0).to_f32()
     if s.theme == "Lancet Light" { a.theme = lancet.theme.default_light(); return }
     if s.theme_path.is_empty() { return }
@@ -58,6 +59,7 @@ pub fn keep(a: lancet.app.App, files: lancet.app.Files, past: Session, whole: bo
     s.theme = a.theme.name.clone()
     s.theme_path = a.theme_path.clone()
     s.font_pt = a.font_pt.to_f64()
+    s.wrap = a.wrap
     if whole {
         s.folder = a.root.clone()
         s.sidebar = a.side_on

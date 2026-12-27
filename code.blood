@@ -320,14 +320,6 @@ fn App.choice_key(mut a: App, files: Files, key: ui.KeyIn, mods: ui.Mods) -> boo
     true
 }
 
-pub fn App.spot(a: App, files: Files, at: u64) -> (f32, f32) {
-    let f = a.frame()
-    let t = a.tabs[a.active]
-    let orig = files.view(a.active)
-    let line = t.doc.buf.line_of(orig, at)
-    (f.text.x + f.gutter - t.scroll_x + t.doc.col_of(orig, at).to_f32() * a.cell, f.text.y + ((line.to_f64() - t.scroll) * a.line_h().to_f64()).to_f32())
-}
-
 fn App.beside(a: App, files: Files, at: u64, w: f32, h: f32, above: bool) -> ui.Rect {
     let (x, y) = a.spot(files, at)
     let lh = a.line_h()
@@ -376,7 +368,7 @@ fn App.under(a: App, files: Files) -> Option<u64> {
     if a.tabs.is_empty() || a.palette.open || !inside(f.text, a.hover_x, a.hover_y) || a.hover_x < f.text.x + f.gutter || a.hover_x > f.text.x + f.text.w - BAR_W { return .None }
     let at = a.offset_at(files, a.hover_x, a.hover_y)
     let (x, y) = a.spot(files, at)
-    if a.hover_y > y + a.line_h() || a.hover_x > x + a.cell * 2.0 { return .None }
+    if a.hover_y > y + a.line_h() || a.hover_x < x - a.cell * 2.0 || a.hover_x > x + a.cell * 2.0 { return .None }
     .Some(at)
 }
 

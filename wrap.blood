@@ -1,0 +1,90 @@
+namespace lancet.app
+
+pub struct Shown { pub line: u64, pub y: f32, pub segs: Vec<lancet.doc.Seg> }
+
+pub fn App.fit_wrap(mut a: App) {
+    if a.tabs.is_empty() { return }
+    let f = a.frame()
+    let cols = (std.num.max(f.text.w - f.gutter - BAR_W - 4.0, 0.0) / a.cell).to_u64()
+    a.tabs[a.active].doc.wrap = if a.wrap { std.num.max(cols, 16) } else { 0 }
+}
+
+fn App.tall(a: App, files: Files, line: u64) -> f64 { a.tabs[a.active].doc.segs(files.view(a.active), line).len().to_f64() }
+
+pub fn App.shown(a: App, files: Files) -> Vec<Shown> {
+    let t = a.tabs[a.active]
+    let f = a.frame()
+    let orig = files.view(a.active)
+    let lh = a.line_h()
+    let line = t.scroll.to_u64()
+    let out: Vec<Shown> = []
+    let y = f.text.y.to_f64()
+    while line < t.doc.buf.lines() && y < (f.text.y + f.text.h).to_f64() {
+        let segs = t.doc.segs(orig, line)
+        let rows = segs.len().to_f64()
+        if out.is_empty() { y -= (t.scroll - line.to_f64()) * rows * lh.to_f64() }
+        out.push(Shown { line, y: (std.f64.round(y * 2.0) / 2.0).to_f32(), segs })
+        y += rows * lh.to_f64()
+        line += 1
+    }
+    out
+}
+
+fn App.scroll_rows(mut a: App, files: Files, by: f64) {
+    if a.tabs[a.active].doc.wrap == 0 { a.scroll_to(a.tabs[a.active].scroll + by); return }
+    let line = a.tabs[a.active].scroll.to_u64()
+    let tall = a.tall(files, line)
+    let at = (a.tabs[a.active].scroll - line.to_f64()) * tall + by
+    while at < 0.0 && line > 0 {
+        line -= 1
+        tall = a.tall(files, line)
+        at += tall
+    }
+    while at >= tall && line + 1 < a.tabs[a.active].doc.buf.lines() {
+        at -= tall
+        line += 1
+        tall = a.tall(files, line)
+    }
+    a.scroll_to(line.to_f64() + std.num.max(std.num.min(at / tall, 0.999_999), 0.0))
+}
+
+fn App.row_of(a: App, files: Files, at: u64) -> f64 {
+    let t = a.tabs[a.active]
+    let orig = files.view(a.active)
+    let line = t.doc.buf.line_of(orig, at)
+    if t.doc.wrap == 0 { return line.to_f64() - t.scroll }
+    let first = t.scroll.to_u64()
+    let far = a.rows() * 3
+    if line + far < first || line > first + far { return line.to_f64() - t.scroll }
+    let row = lancet.doc.seg_at(t.doc.segs(orig, line), at - t.doc.buf.line_start(orig, line)).to_f64() - (t.scroll - first.to_f64()) * a.tall(files, first)
+    for n in std.num.min(line, first)..std.num.max(line, first) { if line > first { row += a.tall(files, n) } else { row -= a.tall(files, n) } }
+    row
+}
+
+pub fn App.spot(a: App, files: Files, at: u64) -> (f32, f32) {
+    let f = a.frame()
+    let t = a.tabs[a.active]
+    let orig = files.view(a.active)
+    let col = t.doc.col_of(orig, at)
+    if t.doc.wrap > 0 {
+        let line = t.doc.buf.line_of(orig, at)
+        let segs = t.doc.segs(orig, line)
+        col -= segs[lancet.doc.seg_at(segs, at - t.doc.buf.line_start(orig, line))].col
+    }
+    (f.text.x + f.gutter - t.scroll_x + col.to_f32() * a.cell, f.text.y + (a.row_of(files, at) * a.line_h().to_f64()).to_f32())
+}
+
+pub fn App.offset_at(a: App, files: Files, x: f32, y: f32) -> u64 {
+    let f = a.frame()
+    let t = a.tabs[a.active]
+    let orig = files.view(a.active)
+    let col = std.f32.floor(std.num.max((x - f.text.x - f.gutter + t.scroll_x) / a.cell, 0.0)).to_u64()
+    if t.doc.wrap == 0 {
+        let line = std.num.max(t.scroll + ((y - f.text.y) / a.line_h()).to_f64(), 0.0).to_u64()
+        return t.doc.at_col(orig, std.num.min(line, t.doc.buf.lines() - 1), col)
+    }
+    let all = a.shown(files)
+    let k = std.slice.partition_point(all.view_of()) { s => s.y <= y }.saturating_sub(1)
+    let row = (std.num.max(y - all[k].y, 0.0) / a.line_h()).to_u64()
+    t.doc.at_row(orig, all[k].line, all[k].segs, row, col)
+}

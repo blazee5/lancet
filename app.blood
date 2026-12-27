@@ -84,7 +84,7 @@ pub struct Node { pub path: str, pub name: str, pub depth: u64, pub dir: bool, p
 pub enum Effect {
     Open { path: str }, PickFile, PickFolder, Close { ix: u64 }, Save { ix: u64 }, SaveAs { ix: u64 }
     Copy { text: str }, Paste, List { path: str }, Walk, Themes, Theme { name: str }, CheckDisk, Quit
-    Jump { to: Target }, Describe, Apply { from: u64 }, Restart
+    Jump { to: Target }, Describe, Apply { from: u64 }, Restart, Keep
 }
 
 pub struct App {
@@ -123,6 +123,7 @@ pub struct App {
     pub heard: bool = false
     pub hunt: Hunt = Hunt {}
     pub theme_path: str = ""
+    pub wrap: bool = false
 }
 
 pub enum Msg { Input(ui.InputEvent), Info(ui.WindowInfo), Blink, Close, Poll, Rest }
@@ -267,24 +268,25 @@ pub fn App.after(mut a: App, files: Files, show: bool) {
 }
 
 pub fn App.reveal(mut a: App, files: Files) {
+    a.fit_wrap()
     let orig = files.view(a.active)
     let rows = a.rows().to_f64()
     let f = a.frame()
     let cell = a.cell
-    let t = a.tabs[a.active].doc.main().head
-    let line = a.tabs[a.active].doc.buf.line_of(orig, t).to_f64()
-    let col = a.tabs[a.active].doc.col_of(orig, t)
-    let top = a.tabs[a.active].scroll
+    let head = a.tabs[a.active].doc.main().head
+    let row = a.row_of(files, head)
     let pad = std.num.min(2.0, (rows - 1.0) / 2.0)
-    if line < top - rows || line > top + rows * 2.0 {
-        top = line - rows / 2.0
-    } else if line < top + pad {
-        top = line - pad
-    } else if line > top + rows - 1.0 - pad {
-        top = line - rows + 1.0 + pad
+    if row < -rows || row > rows * 2.0 {
+        a.scroll_to(a.tabs[a.active].doc.buf.line_of(orig, head).to_f64())
+        a.scroll_rows(files, a.row_of(files, head) - rows / 2.0)
+    } else if row < pad {
+        a.scroll_rows(files, row - pad)
+    } else if row > rows - 1.0 - pad {
+        a.scroll_rows(files, row - rows + 1.0 + pad)
     }
-    a.scroll_to(top)
-    let x = col.to_f32() * cell
+    let long = head - a.tabs[a.active].doc.buf.line_start(orig, a.tabs[a.active].doc.buf.line_of(orig, head)) > lancet.doc.LONG_LINE
+    if a.wrap && !long { a.tabs[a.active].scroll_x = 0.0; return }
+    let x = a.tabs[a.active].doc.col_of(orig, head).to_f32() * cell
     let wide = f.text.w - f.gutter - BAR_W
     let left = a.tabs[a.active].scroll_x
     if x < left + cell * 2.0 { left = x - cell * 2.0 } else if x > left + wide - cell * 4.0 { left = x - wide + cell * 4.0 }
@@ -322,6 +324,12 @@ pub fn App.run(mut a: App, files: Files, c: lancet.keys.Command) {
         .ZoomIn => { a.font_pt = std.num.min(a.font_pt + 1.0, 40.0); return }
         .ZoomOut => { a.font_pt = std.num.max(a.font_pt - 1.0, 7.0); return }
         .ZoomReset => { a.font_pt = 13.0; return }
+        .Wrap => {
+            a.wrap = !a.wrap
+            a.effects.push(.Keep)
+            if !a.tabs.is_empty() { a.reveal(files) }
+            return
+        }
         _ => ()
     }
     if c is .Back { a.go_back(); return }
@@ -629,15 +637,6 @@ fn App.click_tree(mut a: App, y: f32) {
     a.tree = move keep
 }
 
-pub fn App.offset_at(a: App, files: Files, x: f32, y: f32) -> u64 {
-    let f = a.frame()
-    let t = a.tabs[a.active].scroll + ((y - f.text.y) / a.line_h()).to_f64()
-    let line = std.num.min(std.num.max(t, 0.0).to_u64(), a.tabs[a.active].doc.buf.lines() - 1)
-    let px = x - f.text.x - f.gutter + a.tabs[a.active].scroll_x
-    let col = std.num.max(px / a.cell, 0.0)
-    a.tabs[a.active].doc.at_col(files.view(a.active), line, std.f32.floor(col).to_u64())
-}
-
 fn App.unit_at(a: App, files: Files, at: u64, unit: Unit) -> lancet.doc.Caret {
     let orig = files.view(a.active)
     match unit {
@@ -784,8 +783,8 @@ fn App.moved(mut a: App, files: Files, x: f32, y: f32) {
         .Select { unit, base } => {
             if a.tabs.is_empty() { return }
             let f = a.frame()
-            if y < f.text.y { a.scroll_to(a.tabs[a.active].scroll - 1.0) }
-            if y > f.text.y + f.text.h { a.scroll_to(a.tabs[a.active].scroll + 1.0) }
+            if y < f.text.y { a.scroll_rows(files, -1.0) }
+            if y > f.text.y + f.text.h { a.scroll_rows(files, 1.0) }
             let at = a.offset_at(files, x + a.cell * 0.5, std.num.min(std.num.max(y, f.text.y), f.text.y + f.text.h - 1.0))
             let c = a.unit_at(files, at, unit)
             let next = if c.lo() < base.lo() { lancet.doc.Caret { anchor: base.hi(), head: c.lo() } } else { lancet.doc.Caret { anchor: base.lo(), head: std.num.max(c.hi(), base.hi()) } }
@@ -797,7 +796,7 @@ fn App.moved(mut a: App, files: Files, x: f32, y: f32) {
     }
 }
 
-fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, precise: bool) {
+fn App.wheel(mut a: App, files: Files, x: f32, y: f32, dx: f32, dy: f32, precise: bool) {
     let f = a.frame()
     let k: f32 = if precise { 1.0 } else { a.line_h() * 3.0 }
     if a.palette.open { return }
@@ -810,8 +809,8 @@ fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, precise: bool) {
     }
     if a.tabs.is_empty() { return }
     if std.f32.abs(dy) >= std.f32.abs(dx) {
-        a.scroll_to(a.tabs[a.active].scroll + (dy * k / a.line_h()).to_f64())
-    } else {
+        a.scroll_rows(files, (dy * k / a.line_h()).to_f64())
+    } else if !a.wrap {
         a.tabs[a.active].scroll_x = std.num.max(a.tabs[a.active].scroll_x + dx * k, 0.0)
     }
 }
@@ -898,6 +897,7 @@ fn App.key(mut a: App, files: Files, key: ui.KeyIn, mods: ui.Mods) {
 }
 
 pub fn update(mut a: App, files: Files, move m: Msg) {
+    a.fit_wrap()
     match move m {
         .Info(i) => {
             if i.focused && !a.focused { a.effects.push(.CheckDisk) }
@@ -918,7 +918,7 @@ pub fn update(mut a: App, files: Files, move m: Msg) {
                     a.moved(files, ev.x, ev.y)
                 }
                 .Up { .. } | .Cancel => a.drag = .Idle
-                .Wheel { dx, dy, precise } => a.wheel(ev.x, ev.y, dx, dy, precise)
+                .Wheel { dx, dy, precise } => a.wheel(files, ev.x, ev.y, dx, dy, precise)
                 .Key { key, .. } => a.key(files, key, ev.mods)
                 .Text { text } => { a.composing = ""; a.act(files, .Type(text)) }
                 .Composing { text, .. } => { a.composing = text.clone(); a.blink = 0 }
@@ -933,6 +933,7 @@ fn Tab.reach(mut t: Tab, orig: [u8], line: u64) { t.hl.reach(t.doc.buf, orig, li
 
 pub fn App.step(mut a: App, files: Files) -> bool {
     if a.tabs.is_empty() { return false }
+    a.fit_wrap()
     let more = a.scan(files)
     let bottom = a.tabs[a.active].scroll.to_u64() + a.rows() + 1
     let t = a.active

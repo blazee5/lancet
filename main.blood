@@ -100,6 +100,7 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
                 }
                 .Describe => lancet.io.describe(mut a, files)
                 .Apply { from } => a.apply_incoming(files, from)
+                .Keep => ()
                 .Restart => lancet.serve.restart(mut a, mut links)
             }
         }

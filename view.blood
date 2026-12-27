@@ -69,27 +69,25 @@ fn runs_on(line: [u8], at: u64, len: u64) -> bool {
 
 fn caret_on(a: lancet.app.App) -> bool { a.focused && (a.blink % 2 == 0 || a.blink > 20) }
 
+struct Row { x0: f32, y: f32, start: u64, end: u64, segs: Vec<lancet.doc.Seg> }
+
 fn text(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.app.Msg>) {
     let f = a.frame()
     let orig = files.view(a.active)
     let t = a.tabs[a.active]
     let lh = a.line_h()
-    let first = t.scroll.to_u64()
-    let lines = t.doc.buf.lines()
-    let last = std.num.min(first + a.rows() + 2, lines)
-    let x0 = f.text.x + f.gutter - t.scroll_x
     let col0 = (t.scroll_x / a.cell).to_u64()
     let col1 = col0 + (f.text.w / a.cell).to_u64() + 2
-    let lx = t.hl.at(t.doc.buf, orig, first)
+    let lx = t.hl.at(t.doc.buf, orig, t.scroll.to_u64())
     let font = ui.Font.sized(a.font_pt, ui.FACE_MONO)
     let spans: Vec<syntax.Span> = []
     let main = t.doc.main()
     let guide = match t.doc.indent { .Tabs => t.doc.tab, .Spaces(n) => n }
     let depth: u64 = 0
-    for n in first..last {
-        let y = snap(f.text.y + ((n.to_f64() - t.scroll) * lh.to_f64()).to_f32())
-        let start = t.doc.buf.line_start(orig, n)
-        let end = t.doc.buf.line_end(orig, n)
+    for s in a.shown(files) {
+        let start = t.doc.buf.line_start(orig, s.line)
+        let end = t.doc.buf.line_end(orig, s.line)
+        let r = Row { x0: f.text.x + f.gutter - t.scroll_x, y: s.y, start, end, segs: s.segs.clone() }
         let long = end - start > lancet.doc.LONG_LINE
         let from = if long { std.num.min(start + col0, end) } else { start }
         let bytes: Vec<u8> = []
@@ -98,7 +96,7 @@ fn text(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.app.Ms
         let raw: [u8] = line
         if long { spans.clear() } else { lancet.highlight.paint(mut lx, raw, mut spans) }
         if t.doc.carets.len() == 1 && main.is_empty() && main.head >= start && main.head <= end && a.focus is .Text {
-            rect(mut v, f.text.x + f.gutter - 6.0, y, f.text.w, lh, a.theme.line, 0.0)
+            rect(mut v, f.text.x + f.gutter - 6.0, r.y, f.text.w, lh * r.segs.len().to_f32(), a.theme.line, 0.0)
         }
         let blank = true
         let ink: u64 = 0
@@ -109,75 +107,97 @@ fn text(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.app.Ms
         if !long {
             let g = guide
             while g < depth {
-                if g >= col0 { rect(mut v, x0 + g.to_f32() * a.cell, y, 1.0, lh, ui.Color.mix_srgb(a.theme.bg, a.theme.fg, 0.1), 0.0) }
+                if g >= col0 { rect(mut v, r.x0 + g.to_f32() * a.cell, r.y, 1.0, lh, ui.Color.mix_srgb(a.theme.bg, a.theme.fg, 0.1), 0.0) }
                 g += guide
             }
         }
-        marks(a, orig, mut v, x0, y, start, end, a.find.hits)
-        marks(a, orig, mut v, x0, y, start, end, a.find.head)
+        marks(a, orig, mut v, r, a.find.hits)
+        marks(a, orig, mut v, r, a.find.head)
         for c in t.doc.carets {
             if c.hi() < start || c.lo() > end { continue }
-            if !c.is_empty() { band(a, orig, mut v, x0, y, start, end, c.lo(), c.hi(), a.theme.selection) }
+            if !c.is_empty() { band(a, orig, mut v, r, c.lo(), c.hi(), a.theme.selection) }
         }
         let run_from: u64 = 0
         let run_to: u64 = 0
-        let run_col: u64 = 0
+        let run_x: f32 = 0.0
+        let run_y: f32 = 0.0
         let tone: u64 = 0
         let k: u64 = 0
+        let row: u64 = 0
         let skip = if long { col0 } else { 0 }
         lancet.doc.cells(raw, t.doc.tab) { at, len, col, _ =>
             while k < spans.len() && spans[k].end <= at { k += 1 }
+            let turns = row + 1 < r.segs.len() && at >= r.segs[row + 1].at
             let now = if k < spans.len() && spans[k].start <= at { lancet.theme.tone_index(spans[k].tone) } else { 0 }
             let joins = runs_on(raw, at, len)
-            if run_to > run_from && (now != tone || !joins || run_to != at) {
-                flush(a, mut v, line, run_from, run_to, x0, y, lh, run_col + skip, tone, font)
+            if run_to > run_from && (now != tone || !joins || run_to != at || turns) {
+                put(mut v, line[run_from..run_to], run_x, run_y, lh, a.theme.tones[tone], font)
                 run_from = at
                 run_to = at
             }
-            if col + skip > col1 { return false }
-            if col + skip + 2 < col0 || raw[at] == '\t' || raw[at] == ' ' && run_from == run_to { return true }
-            if run_from == run_to { run_from = at; run_col = col; tone = now }
+            if turns { row += 1 }
+            let shown = col + skip - r.segs[row].col
+            if r.segs.len() == 1 && shown > col1 { return false }
+            if shown + 2 < col0 || raw[at] == '\t' || raw[at] == ' ' && run_from == run_to { return true }
+            if run_from == run_to {
+                run_from = at
+                run_x = r.x0 + shown.to_f32() * a.cell
+                run_y = r.y + row.to_f32() * lh
+                tone = now
+            }
             run_to = at + len
             if !joins {
-                flush(a, mut v, line, run_from, run_to, x0, y, lh, run_col + skip, tone, font)
+                put(mut v, line[run_from..run_to], run_x, run_y, lh, a.theme.tones[tone], font)
                 run_from = run_to
             }
             true
         }
-        if run_to > run_from { flush(a, mut v, line, run_from, run_to, x0, y, lh, run_col + skip, tone, font) }
-        flags(a, orig, mut v, x0, y, start, end)
+        if run_to > run_from { put(mut v, line[run_from..run_to], run_x, run_y, lh, a.theme.tones[tone], font) }
+        flags(a, orig, mut v, r)
         if a.focus is .Text && caret_on(a) {
             for c in t.doc.carets {
                 if c.head < start || c.head > end { continue }
-                let x = x0 + t.doc.col_of(orig, c.head).to_f32() * a.cell
+                let (x, y) = r.point(a, orig, c.head)
                 rect(mut v, x - 1.0, y + 1.0, 2.0, lh - 2.0, a.theme.caret, 1.0)
             }
         }
         if !a.composing.is_empty() && main.head >= start && main.head <= end {
-            let x = x0 + t.doc.col_of(orig, main.head).to_f32() * a.cell
+            let (x, y) = r.point(a, orig, main.head)
             rect(mut v, x, y + lh - 2.0, std.text.str_width(a.composing).to_f32() * a.cell, 1.5, a.theme.accent, 0.0)
             put(mut v, a.composing, x, y, lh, a.theme.fg, font)
         }
     }
 }
 
-fn flush(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>, line: str, from: u64, to: u64, x0: f32, y: f32, lh: f32, col: u64, tone: u64, font: ui.Font) {
-    put(mut v, line[from..to], x0 + col.to_f32() * a.cell, y, lh, a.theme.tones[tone], font)
+fn Row.point(r: Row, a: lancet.app.App, orig: [u8], at: u64) -> (f32, f32) {
+    let k = lancet.doc.seg_at(r.segs, at - r.start)
+    (r.x0 + (a.tabs[a.active].doc.col_of(orig, at) - r.segs[k].col).to_f32() * a.cell, r.y + k.to_f32() * a.line_h())
 }
 
-fn band(a: lancet.app.App, orig: [u8], mut v: ui.View<lancet.app.Msg>, x0: f32, y: f32, start: u64, end: u64, lo: u64, hi: u64, fill: ui.Color) {
+fn Row.parts(r: Row, a: lancet.app.App, orig: [u8], lo: u64, hi: u64, f: (f32, f32, f32) -> () from {}) {
     let d = a.tabs[a.active].doc
-    let c0 = if lo <= start { 0 } else { d.col_of(orig, lo) }
-    let c1 = d.col_of(orig, std.num.min(hi, end))
-    let w = (c1 - c0).to_f32() * a.cell + (if hi > end { a.cell * 0.5 } else { 0.0 })
-    rect(mut v, x0 + c0.to_f32() * a.cell, y, w, a.line_h(), fill, 2.0)
+    for k in 0..r.segs.len() {
+        let from = r.start + r.segs[k].at
+        let to = if k + 1 < r.segs.len() { r.start + r.segs[k + 1].at } else { r.end }
+        if hi < from || lo > to || hi == from && k > 0 { continue }
+        let c0 = if lo <= from { r.segs[k].col } else { d.col_of(orig, lo) }
+        let c1 = d.col_of(orig, std.num.min(hi, to))
+        f(r.x0 + (c0 - r.segs[k].col).to_f32() * a.cell, r.y + k.to_f32() * a.line_h(), (c1 - c0).to_f32() * a.cell)
+    }
 }
 
-fn marks(a: lancet.app.App, orig: [u8], mut v: ui.View<lancet.app.Msg>, x0: f32, y: f32, start: u64, end: u64, hits: Vec<lancet.search.Hit>) {
-    let k = std.slice.partition_point(hits.view_of()) { h => h.to <= start }
+fn band(a: lancet.app.App, orig: [u8], mut v: ui.View<lancet.app.Msg>, r: Row, lo: u64, hi: u64, fill: ui.Color) {
+    let tail = if hi > r.end { a.cell * 0.5 } else { 0.0 }
+    let boxes: Vec<(f32, f32, f32)> = []
+    r.parts(a, orig, lo, hi) { x, y, w => boxes.push((x, y, w)) }
+    for i in 0..boxes.len() { rect(mut v, boxes[i].0, boxes[i].1, boxes[i].2 + (if i + 1 == boxes.len() { tail } else { 0.0 }), a.line_h(), fill, 2.0) }
+}
+
+fn marks(a: lancet.app.App, orig: [u8], mut v: ui.View<lancet.app.Msg>, r: Row, hits: Vec<lancet.search.Hit>) {
+    let k = std.slice.partition_point(hits.view_of()) { h => h.to <= r.start }
     let drawn: u64 = 0
-    while k < hits.len() && hits[k].from < end && drawn < 400 {
-        band(a, orig, mut v, x0, y, start, end, hits[k].from, hits[k].to, a.theme.hit)
+    while k < hits.len() && hits[k].from < r.end && drawn < 400 {
+        band(a, orig, mut v, r, hits[k].from, hits[k].to, a.theme.hit)
         k += 1
         drawn += 1
     }
@@ -185,23 +205,25 @@ fn marks(a: lancet.app.App, orig: [u8], mut v: ui.View<lancet.app.Msg>, x0: f32,
 
 fn level_color(a: lancet.app.App, level: u64) -> ui.Color { if level == 1 { a.theme.error } else if level == 2 { a.theme.warning } else { a.theme.accent } }
 
-fn flags(a: lancet.app.App, orig: [u8], mut v: ui.View<lancet.app.Msg>, x0: f32, y: f32, start: u64, end: u64) {
+fn flags(a: lancet.app.App, orig: [u8], mut v: ui.View<lancet.app.Msg>, r: Row) {
     let t = a.tabs[a.active]
-    if t.flags.is_empty() || end - start > lancet.doc.LONG_LINE { return }
+    if t.flags.is_empty() || r.end - r.start > lancet.doc.LONG_LINE { return }
     let drawn: u64 = 0
     for f in t.flags {
-        if f.from > end || drawn > 40 { break }
-        if f.to < start || f.from < start && f.to == start { continue }
+        if f.from > r.end || drawn > 40 { break }
+        if f.to < r.start || f.from < r.start && f.to == r.start { continue }
         drawn += 1
-        let c0 = t.doc.col_of(orig, std.num.max(f.from, start))
-        let c1 = std.num.max(t.doc.col_of(orig, std.num.min(f.to, end)), c0 + 1)
-        let x = x0 + c0.to_f32() * a.cell
-        let stop = std.num.min(x0 + c1.to_f32() * a.cell, a.w)
-        let up = false
-        while x < stop {
-            rect(mut v, x, y + a.line_h() - (if up { 3.5 } else { 2.0 }), 2.5, 1.5, level_color(a, f.level), 0.5)
-            x += 2.5
-            up = !up
+        let boxes: Vec<(f32, f32, f32)> = []
+        r.parts(a, orig, f.from, f.to) { x, y, w => boxes.push((x, y, std.num.max(w, a.cell))) }
+        for b in boxes {
+            let x = b.0
+            let stop = std.num.min(x + b.2, a.w)
+            let up = false
+            while x < stop {
+                rect(mut v, x, b.1 + a.line_h() - (if up { 3.5 } else { 2.0 }), 2.5, 1.5, level_color(a, f.level), 0.5)
+                x += 2.5
+                up = !up
+            }
         }
     }
 }
@@ -234,21 +256,19 @@ fn gutter(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.app.
     let f = a.frame()
     let t = a.tabs[a.active]
     let lh = a.line_h()
-    let first = t.scroll.to_u64()
     let on = t.doc.buf.line_of(files.view(a.active), t.doc.main().head)
     let font = ui.Font.sized(a.font_pt, ui.FACE_MONO)
     rect(mut v, f.text.x, f.text.y, f.gutter - 6.0, f.text.h, a.theme.bg, 0.0)
-    for n in first..std.num.min(first + a.rows() + 2, t.doc.buf.lines()) {
-        let y = snap(f.text.y + ((n.to_f64() - t.scroll) * lh.to_f64()).to_f32())
-        let s = "${n + 1}"
-        put(mut v, s, f.text.x + f.gutter - 18.0 - s.len().to_f32() * a.cell, y, lh, if n == on { a.theme.line_no_on } else { a.theme.line_no }, font)
-    }
-    let bottom = first + a.rows() + 2
-    for x in t.flags {
-        if x.level > 2 { continue }
-        let n = t.doc.buf.line_of(files.view(a.active), x.from)
-        if n > bottom { break }
-        if n >= first { rect(mut v, f.text.x + 7.0, snap(f.text.y + ((n.to_f64() - t.scroll) * lh.to_f64()).to_f32()) + lh / 2.0 - 3.0, 6.0, 6.0, level_color(a, x.level), 3.0) }
+    let k: u64 = 0
+    for r in a.shown(files) {
+        let s = "${r.line + 1}"
+        put(mut v, s, f.text.x + f.gutter - 18.0 - s.len().to_f32() * a.cell, r.y, lh, if r.line == on { a.theme.line_no_on } else { a.theme.line_no }, font)
+        let start = t.doc.buf.line_start(files.view(a.active), r.line)
+        let end = t.doc.buf.line_end(files.view(a.active), r.line)
+        while k < t.flags.len() && t.flags[k].from < start { k += 1 }
+        let worst: u64 = 9
+        while k < t.flags.len() && t.flags[k].from <= end { worst = std.num.min(worst, t.flags[k].level); k += 1 }
+        if worst <= 2 { rect(mut v, f.text.x + 7.0, r.y + lh / 2.0 - 3.0, 6.0, 6.0, level_color(a, worst), 3.0) }
     }
     let (top, size) = a.thumb()
     if size < f.text.h - 1.0 {

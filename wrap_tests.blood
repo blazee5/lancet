@@ -1,0 +1,80 @@
+namespace lancet.app
+
+fn wide(text: str, wrap: bool) -> (App, Files) {
+    let a = start()
+    let files = Files.new()
+    a.w = 400.0
+    a.wrap = wrap
+    a.tabs.push(Tab { doc: lancet.doc.Doc.new(text), path: "/w.txt", name: "w", hl: lancet.highlight.Highlighter.new("/w.txt") })
+    files.push(std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(std.bytes.of_str(text))))
+    a.fit_wrap()
+    (a, move files)
+}
+
+test "lines break at spaces, long words break anywhere, and nothing is lost" {
+    let d = lancet.doc.Doc.new([])
+    d.wrap = 20
+    let text = "alpha beta gamma delta epsilon ${"x".repeat(50)} я😀 end"
+    d.paste([], text)
+    let segs = d.segs([], 0)
+    let raw: [u8] = text
+    for k in 1..segs.len() {
+        assert segs[k].at > segs[k - 1].at
+        assert segs[k].col - segs[k - 1].col <= 21
+        assert segs[k].col == d.col_of([], segs[k].at)
+    }
+    assert text[0..segs[1].at] == "alpha beta gamma "
+    assert raw[segs[2].at] == 'x' && raw[segs[3].at] == 'x'
+}
+
+test "every place on screen maps back to itself, wrapped or not" {
+    let text = ""
+    for i in 0..60 { text.push("line $i ${"word\tя ".repeat(i % 23)}\n") }
+    for wrap in [false, true] {
+        let (a, files) = wide(text, wrap)
+        for _ in 0..12 {
+            a.scroll_rows(files, 3.7)
+            for s in a.shown(files) {
+                let start = a.tabs[0].doc.buf.line_start(text, s.line)
+                let end = a.tabs[0].doc.buf.line_end(text, s.line)
+                let at = start
+                while at < end {
+                    let (x, y) = a.spot(files, at)
+                    if y > 40.0 && y < a.h && x < a.w || wrap { assert a.offset_at(files, x + 1.0, y + 3.0) == at || y < TABS_H }
+                    at = a.tabs[0].doc.next_char(text, at)
+                }
+            }
+        }
+        files.close()
+    }
+}
+
+test "down walks every row, up walks back, and the caret stays on screen" {
+    let text = ""
+    for i in 0..40 { text.push("${"some words here ".repeat(i % 9 * 6)}$i\n") }
+    let (a, files) = wide(text, true)
+    press_key(mut a, files, "up")
+    let rows: u64 = 0
+    for n in 0..a.tabs[0].doc.buf.lines() { rows += a.tabs[0].doc.segs(text, n).len() }
+    assert rows > 80
+    for _ in 1..rows {
+        let was = a.tabs[0].doc.main().head
+        press_key(mut a, files, "down")
+        assert a.tabs[0].doc.main().head > was
+        let (_, y) = a.spot(files, a.tabs[0].doc.main().head)
+        assert y >= TABS_H - 1.0 && y + a.line_h() <= a.h - STATUS_H + 1.0
+    }
+    assert a.tabs[0].doc.main().head == text.len()
+    for _ in 1..rows { press_key(mut a, files, "up") }
+    assert a.tabs[0].doc.main().head == 0 && a.tabs[0].scroll == 0.0
+    files.close()
+}
+
+test "switching wrap keeps the caret in view" {
+    let (a, files) = wide("${"many words in a row ".repeat(40)}\n".repeat(80), false)
+    for _ in 0..70 { press_key(mut a, files, "down") }
+    press_key(mut a, files, "alt+z")
+    let (_, y) = a.spot(files, a.tabs[0].doc.main().head)
+    assert y >= TABS_H && y < a.h - STATUS_H
+    files.close()
+}

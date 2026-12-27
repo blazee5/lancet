@@ -28,6 +28,7 @@ pub struct Doc {
     pub crlf: bool
     pub indent: Indent
     pub tab: u64
+    pub wrap: u64 = 0
     pub version: u64
     pub low: u64
     priv undos: Vec<Group>
@@ -228,6 +229,59 @@ pub fn Doc.at_col(d: Doc, orig: [u8], line: u64, want: u64) -> u64 {
     found
 }
 
+@derive(Copy, Eq)
+pub struct Seg { pub at: u64, pub col: u64 }
+
+pub fn seg_at(segs: Vec<Seg>, at: u64) -> u64 { std.slice.partition_point(segs.view_of()) { s => s.at <= at }.saturating_sub(1) }
+
+pub fn Doc.segs(d: Doc, orig: [u8], line: u64) -> Vec<Seg> {
+    let out: Vec<Seg> = [Seg { at: 0, col: 0 }]
+    if d.wrap == 0 { return out }
+    let start = d.buf.line_start(orig, line)
+    let end = d.buf.line_end(orig, line)
+    if (end - start) * d.tab <= d.wrap || end - start > LONG_LINE { return out }
+    let text: Vec<u8> = []
+    d.buf.read(orig, start, end, mut text)
+    let gap = Seg { at: 0, col: 0 }
+    cells(text, d.tab) { at, len, col, width =>
+        let last = out[out.len() - 1]
+        let space = text[at] == ' ' || text[at] == '\t'
+        if col + width > last.col + d.wrap && !space { out.push(if gap.at > last.at { gap } else { Seg { at, col } }) }
+        if space { gap = Seg { at: at + len, col: col + width } }
+        true
+    }
+    out
+}
+
+pub fn Doc.at_row(d: Doc, orig: [u8], line: u64, segs: Vec<Seg>, row: u64, col: u64) -> u64 {
+    let k = std.num.min(row, segs.len() - 1)
+    let start = d.buf.line_start(orig, line)
+    let at = std.num.max(d.at_col(orig, line, segs[k].col + col), start + segs[k].at)
+    if k + 1 < segs.len() { std.num.min(at, d.prev_char(orig, start + segs[k + 1].at)) } else { at }
+}
+
+fn Doc.vertical_rows(d: Doc, orig: [u8], c: Caret, up: bool, by: u64) -> Caret {
+    let line = d.buf.line_of(orig, c.head)
+    let segs = d.segs(orig, line)
+    let row = seg_at(segs, c.head - d.buf.line_start(orig, line))
+    let goal = if c.goal == NO_GOAL { d.col_of(orig, c.head) - segs[row].col } else { c.goal }
+    for _ in 0..by {
+        if up && row == 0 {
+            if line == 0 { return Caret { anchor: 0, head: 0, goal } }
+            line -= 1
+            segs = d.segs(orig, line)
+            row = segs.len() - 1
+        } else if up { row -= 1 } else if row + 1 < segs.len() { row += 1 } else {
+            if line + 1 == d.buf.lines() { return Caret { anchor: d.buf.len(), head: d.buf.len(), goal } }
+            line += 1
+            segs = d.segs(orig, line)
+            row = 0
+        }
+    }
+    let head = d.at_row(orig, line, segs, row, goal)
+    Caret { anchor: head, head, goal }
+}
+
 pub fn Doc.next_char(d: Doc, orig: [u8], at: u64) -> u64 {
     if at >= d.buf.len() { return at }
     let w: Vec<u8> = []
@@ -292,6 +346,7 @@ fn Doc.first_text(d: Doc, orig: [u8], line: u64) -> u64 {
 }
 
 fn Doc.vertical(d: Doc, orig: [u8], c: Caret, up: bool, by: u64) -> Caret {
+    if d.wrap > 0 { return d.vertical_rows(orig, c, up, by) }
     let line = d.buf.line_of(orig, c.head)
     let last = d.buf.lines() - 1
     let goal = if c.goal == NO_GOAL { d.col_of(orig, c.head) } else { c.goal }
