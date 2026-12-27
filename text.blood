@@ -168,6 +168,33 @@ pub fn Buffer.read(b: Buffer, orig: [u8], from: u64, to: u64, mut out: Vec<u8>) 
     }
 }
 
+pub fn Buffer.at_pos(b: Buffer, orig: [u8], line: u64, col: u64, utf8: bool) -> u64 {
+    if line >= b.lines() { return b.len() }
+    let start = b.line_start(orig, line)
+    let end = b.line_end(orig, line)
+    if utf8 { return std.num.min(start + col, end) }
+    let at = start
+    let units: u64 = 0
+    while at < end && units < col {
+        let lead = b.byte(orig, at)
+        units += if lead >= 0xF0u8 { 2 } else { 1 }
+        at += if lead >= 0xF0u8 { 4 } else if lead >= 0xE0u8 { 3 } else if lead >= 0xC0u8 { 2 } else { 1 }
+    }
+    std.num.min(at, end)
+}
+
+pub fn Buffer.pos_of(b: Buffer, orig: [u8], at: u64, utf8: bool) -> (u64, u64) {
+    let line = b.line_of(orig, at)
+    let start = b.line_start(orig, line)
+    if utf8 { return (line, at - start) }
+    let units: u64 = 0
+    b.for_chunks(orig, start, at) { _, bytes =>
+        for c in bytes { units += if c >= 0xF0u8 { 2 } else if c >= 0x80u8 && c < 0xC0u8 { 0 } else { 1 } }
+        true
+    }
+    (line, units)
+}
+
 pub fn Buffer.edit(mut b: Buffer, orig: [u8], e: Edits) -> Change {
     let base = b.added.len()
     let at = std.bytes.find_byte(e.bytes.view_of(), 0, e.bytes.len(), '\n')

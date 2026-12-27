@@ -1,0 +1,538 @@
+namespace lancet.app
+
+pub const MOST_CODE: u64 = 4_194_304
+pub const REST_NS: u64 = 350_000_000
+pub const CHOICE_ROWS: u64 = 10
+const SETTLE: u64 = 6
+const WORDS_NEAR: u64 = 262_144
+
+pub struct Flag { pub from: u64, pub to: u64, pub level: u64, pub text: str }
+
+pub struct Choices {
+    pub open: bool = false
+    pub start: u64 = 0
+    pub items: Vec<lancet.lsp.Item> = []
+    pub shown: Vec<u64> = []
+    pub pick: u64 = 0
+    pub top: u64 = 0
+    pub partial: bool = false
+    pub utf8: bool = false
+    pub words: bool = false
+}
+
+pub struct Tip { pub open: bool = false, pub at: u64 = 0, pub lines: Vec<str> = [], pub call: bool = false }
+
+pub struct Target { pub path: str, pub line: u64, pub col: u64, pub utf8: bool }
+
+fn is_word(b: u8) -> bool { b == '_' || b >= 0x80u8 || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+
+pub fn Tab.shift_flags(mut t: Tab, low: u64) {
+    let now = t.doc.buf.len()
+    let was = t.length
+    t.length = now
+    if t.flags.is_empty() { return }
+    let kept: Vec<Flag> = []
+    for f in t.flags {
+        if f.to <= low { kept.push(f.clone()); continue }
+        if f.from < low && f.to > low || f.from + now < low + was { continue }
+        kept.push(Flag { from: f.from + now - was, to: f.to + now - was, level: f.level, text: f.text.clone() })
+    }
+    t.flags = move kept
+}
+
+fn Tab.place(t: Tab, orig: [u8], r: lancet.lsp.Range, utf8: bool) -> (u64, u64) {
+    let from = t.doc.buf.at_pos(orig, r.line, r.col, utf8)
+    (from, std.num.max(from, t.doc.buf.at_pos(orig, r.end_line, r.end_col, utf8)))
+}
+
+pub fn App.hush(mut a: App) {
+    a.choices = Choices {}
+    a.tip = Tip {}
+}
+
+fn App.offers(a: App, ask: lancet.lsp.Ask) -> bool {
+    if a.tabs.is_empty() { return false }
+    if a.tabs[a.active].server is .Some(k) { a.servers[k].offers(ask) } else { false }
+}
+
+pub fn App.wants_moves(a: App) -> bool { !a.tabs.is_empty() && !a.palette.open && (a.tabs[a.active].server.is_some() || !a.tabs[a.active].flags.is_empty()) }
+
+pub fn App.has_servers(a: App) -> bool { a.servers.view_of().any({ s => !(s.phase is .Gone) }) }
+
+pub fn App.wants_draw(mut a: App) -> bool { std.mem.replace(mut a.heard, false) }
+
+pub fn App.is_busy(a: App) -> bool {
+    if a.servers.view_of().any({ s => !s.waiting.is_empty() || !s.out.is_empty() }) { return true }
+    a.tabs.view_of().any({ t =>
+        let .Some(k) = t.server else { return false }
+        let .Some(c) = a.servers[k].copy_of(t.path) else { return a.servers[k].phase is .Ready }
+        a.servers[k].copies[c].version != t.doc.version
+    })
+}
+
+fn App.sync_tab(mut a: App, files: Files, i: u64, now: bool) {
+    let .Some(k) = a.tabs[i].server else { return }
+    if !(a.servers[k].phase is .Ready) { return }
+    let version = a.tabs[i].doc.version
+    let ns = a.tabs[i].disk_ns
+    let had = a.servers[k].copy_of(a.tabs[i].path)
+    if had is .Some(c) {
+        if a.servers[k].copies[c].version == version {
+            if a.servers[k].copies[c].disk_ns != ns { a.servers[k].saved(c, ns) }
+            return
+        }
+        if a.tabs[i].settled != version { a.tabs[i].settled = version; a.tabs[i].quiet = 0 }
+        a.tabs[i].quiet += 1
+        if !now && a.tabs[i].quiet < SETTLE { return }
+    }
+    let bytes: Vec<u8> = []
+    if a.tabs[i].doc.buf.len() <= MOST_CODE { a.tabs[i].doc.buf.read(files.view(i), 0, a.tabs[i].doc.buf.len(), mut bytes) }
+    let text = std.text.from_utf8(bytes) ?? ""
+    if text.len() != a.tabs[i].doc.buf.len() {
+        if had is .Some(c) { a.servers[k].shut(c) }
+        a.tabs[i].server = .None
+        a.tabs[i].flags.clear()
+        return
+    }
+    if had is .Some(c) { a.servers[k].change(c, version, text) } else { a.servers[k].open(a.tabs[i].path, lang_id(a.tabs[i].path), version, ns, text) }
+}
+
+pub fn App.sync(mut a: App, files: Files, now: bool) {
+    for i in 0..a.tabs.len() { a.sync_tab(files, i, now && i == a.active) }
+    for k in 0..a.servers.len() {
+        let c: u64 = 0
+        while c < a.servers[k].copies.len() {
+            let path = a.servers[k].copies[c].path.clone()
+            if a.tabs.view_of().any({ t => t.path == path && t.server == .Some(k) }) { c += 1 } else { a.servers[k].shut(c) }
+        }
+    }
+}
+
+pub fn lang_id(path: str) -> str {
+    let ext = std.path.extension(path) ?? ""
+    match ext {
+        "rs" => "rust"
+        "py" | "pyi" => "python"
+        "ts" | "mts" | "cts" => "typescript"
+        "tsx" => "typescriptreact"
+        "js" | "mjs" | "cjs" => "javascript"
+        "jsx" => "javascriptreact"
+        "h" | "c" => "c"
+        "cc" | "cpp" | "cxx" | "hpp" => "cpp"
+        "m" => "objective-c"
+        "mm" => "objective-cpp"
+        _ => ext
+    }
+}
+
+fn App.ask_for(mut a: App, files: Files, ask: lancet.lsp.Ask, at: u64, more: str) -> bool {
+    if !a.offers(ask) { return false }
+    a.sync(files, true)
+    let i = a.active
+    let .Some(k) = a.tabs[i].server else { return false }
+    let (line, col) = a.tabs[i].doc.buf.pos_of(files.view(i), at, a.servers[k].utf8)
+    a.servers[k].ask(ask, a.tabs[i].path, a.tabs[i].doc.version, at, line, col, more)
+    true
+}
+
+fn App.ask_at(mut a: App, files: Files, ask: lancet.lsp.Ask, at: u64) {
+    let i = a.active
+    let more = match a.tabs[i].doc.indent {
+        .Tabs => "{\"tabSize\":${a.tabs[i].doc.tab},\"insertSpaces\":false}"
+        .Spaces(n) => "{\"tabSize\":$n,\"insertSpaces\":true}"
+    }
+    if a.ask_for(files, ask, at, more) { return }
+    if ask is .Hover && !a.flags_at(at).is_empty() { a.show_tip(at, "", false); return }
+    a.note = if a.tabs[i].server is .Some(k) {
+        match a.servers[k].phase {
+            .Starting => "${a.servers[k].name} is still starting"
+            .Ready => "${a.servers[k].name} can't do this"
+            .Gone => "${a.servers[k].name} isn't running"
+        }
+    } else { "No language server for this file" }
+}
+
+fn App.flags_at(a: App, at: u64) -> Vec<str> {
+    [f.text.clone() for f in a.tabs[a.active].flags if at >= f.from && (at < f.to || at == f.from)]
+}
+
+fn App.show_tip(mut a: App, at: u64, text: str, call: bool) {
+    let lines: Vec<str> = []
+    if !call { for s in a.flags_at(at) { fold(s, mut lines) } }
+    if !lines.is_empty() && !text.is_empty() { lines.push("") }
+    if !text.is_empty() { fold(text, mut lines) }
+    if lines.len() > 16 {
+        lines.truncate(15)
+        lines.push("…")
+    }
+    a.tip = Tip { open: !lines.is_empty(), at, lines: move lines, call }
+}
+
+fn fold(text: str, mut out: Vec<str>) {
+    for line in text.split("\n") {
+        let row = ""
+        let wide: u64 = 0
+        for part in line.split(" ") {
+            let n = std.text.str_width(part)
+            if wide > 0 && wide + n + 1 > 88 {
+                out.push(std.mem.take(mut row))
+                wide = 0
+            }
+            if wide > 0 || !row.is_empty() { row.push(" ") }
+            row.push(part)
+            if row.is_empty() { row.push(" ") }
+            wide += n + 1
+        }
+        out.push(row.trim_end())
+    }
+}
+
+fn App.suggest(mut a: App, files: Files, what: Act) {
+    if !a.tip.call { a.tip = Tip {} }
+    let one = a.tabs[a.active].doc.carets.len() == 1
+    match what {
+        .Type(s) => {
+            if s.is_empty() || !one { a.hush(); return }
+            let b = s.byte(s.len() - 1)
+            if b == ')' { a.tip = Tip {} }
+            if is_word(b) { a.complete(files, false); return }
+            a.choices = Choices {}
+            let head = a.tabs[a.active].doc.main().head
+            if b == '(' || b == ',' { let _ = a.ask_for(files, .Signature, head, "") }
+            if a.offers(.Complete) && a.tabs[a.active].server is .Some(k) {
+                if a.servers[k].triggers.contains(b) { let _ = a.ask_for(files, .Complete, head, "") }
+            }
+        }
+        .Delete(.Left) => if a.choices.open { a.refresh(files) }
+        _ => a.hush()
+    }
+}
+
+fn App.complete(mut a: App, files: Files, wanted: bool) {
+    let i = a.active
+    let orig = files.view(i)
+    let head = a.tabs[i].doc.main().head
+    let start = a.tabs[i].doc.word_from(orig, head)
+    if a.choices.open && a.choices.start == start && !a.choices.partial && !wanted { a.refresh(files); return }
+    if !wanted {
+        let first = a.tabs[i].doc.buf.byte(orig, start)
+        if first >= '0' && first <= '9' { a.choices = Choices {}; return }
+    }
+    if a.offers(.Complete) {
+        let _ = a.ask_for(files, .Complete, start, "")
+        if a.choices.open { a.refresh(files) }
+        return
+    }
+    if a.tabs[i].hl.lang == "plain" && !wanted || head - start < 2 && !wanted { return }
+    a.choices = Choices { open: true, start, words: true, items: a.words_near(orig, start, head) }
+    a.refresh(files)
+}
+
+fn App.words_near(a: App, orig: [u8], start: u64, head: u64) -> Vec<lancet.lsp.Item> {
+    let d = a.tabs[a.active].doc
+    let from = start.saturating_sub(WORDS_NEAR)
+    let text: Vec<u8> = []
+    d.buf.read(orig, from, std.num.min(head + WORDS_NEAR, d.buf.len()), mut text)
+    let out: Vec<lancet.lsp.Item> = []
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_word(text[i]) { i += 1; continue }
+        let k = i
+        while k < text.len() && is_word(text[k]) { k += 1 }
+        let digit = text[i] >= '0' && text[i] <= '9'
+        if k - i >= 3 && k - i <= 80 && !digit && from + i != start {
+            let w = std.text.from_utf8_slice(text[i..k]) ?? ""
+            if !w.is_empty() && seen.insert(w.clone()) {
+                out.push(lancet.lsp.Item { label: w.clone(), detail: "", filter: w.clone(), order: "", text: w, at: .None, more: [] })
+            }
+        }
+        i = k
+    }
+    out
+}
+
+fn App.refresh(mut a: App, files: Files) {
+    let i = a.active
+    let orig = files.view(i)
+    let head = a.tabs[i].doc.main().head
+    let start = a.tabs[i].doc.word_from(orig, head)
+    if start != a.choices.start || head == start && a.choices.words { a.choices = Choices {}; return }
+    let typed: Vec<u8> = []
+    a.tabs[i].doc.buf.read(orig, start, head, mut typed)
+    let q = std.text.from_utf8(typed) ?? ""
+    a.choices.pick = 0
+    a.choices.top = 0
+    a.choices.shown.clear()
+    if q.is_empty() {
+        for k in 0..std.num.min(a.choices.items.len(), 200) { a.choices.shown.push(k) }
+    } else {
+        let names: Vec<str> = [it.filter.clone() for it in a.choices.items]
+        let m = fuzzy.Matcher.new(.Smart)
+        for r in m.rank_lines(q, names.view_of(), 200, .Fuzzy) { a.choices.shown.push(r.index) }
+    }
+    let done = a.choices.shown.len() == 1 && a.choices.items[a.choices.shown[0]].text == q
+    if a.choices.shown.is_empty() || done { a.choices.open = false }
+}
+
+fn App.accept_choice(mut a: App, files: Files) {
+    let c = std.mem.replace(mut a.choices, Choices {})
+    let it = c.items[c.shown[c.pick]].clone()
+    let i = a.active
+    let orig = files.view(i)
+    let head = a.tabs[i].doc.main().head
+    let from = c.start
+    if it.at is .Some(r) {
+        let at = a.tabs[i].doc.buf.at_pos(orig, r.line, r.col, c.utf8)
+        if at <= head && a.tabs[i].doc.buf.line_of(orig, at) == a.tabs[i].doc.buf.line_of(orig, head) { from = at }
+    }
+    let list: Vec<lancet.doc.Swap> = []
+    let caret = from + it.text.len()
+    for e in it.more {
+        let (lo, hi) = a.tabs[i].place(orig, e.at, c.utf8)
+        if hi > from { continue }
+        caret = caret + e.text.len() - (hi - lo)
+        list.push(lancet.doc.Swap { from: lo, to: hi, text: std.bytes.of_str(e.text) })
+    }
+    list.push(lancet.doc.Swap { from, to: head, text: std.bytes.of_str(it.text) })
+    if !a.tabs[i].doc.swap_all(orig, move list) { return }
+    a.tabs[i].doc.set_carets([lancet.doc.Caret.at(caret)])
+    a.after(files, true)
+}
+
+fn App.choice_key(mut a: App, files: Files, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !a.choices.open || !(a.focus is .Text) || mods.cmd || mods.ctrl || mods.opt || mods.shift { return false }
+    let n = a.choices.shown.len()
+    match key {
+        .Up => a.choices.pick = (a.choices.pick + n - 1) % n
+        .Down => a.choices.pick = (a.choices.pick + 1) % n
+        .Escape => a.choices = Choices {}
+        .Tab => { a.accept_choice(files); return true }
+        .Enter => {
+            if a.choices.words { a.choices = Choices {}; return false }
+            a.accept_choice(files)
+            return true
+        }
+        _ => return false
+    }
+    if a.choices.pick < a.choices.top { a.choices.top = a.choices.pick }
+    if a.choices.pick >= a.choices.top + CHOICE_ROWS { a.choices.top = a.choices.pick + 1 - CHOICE_ROWS }
+    true
+}
+
+pub fn App.spot(a: App, files: Files, at: u64) -> (f32, f32) {
+    let f = a.frame()
+    let t = a.tabs[a.active]
+    let orig = files.view(a.active)
+    let line = t.doc.buf.line_of(orig, at)
+    (f.text.x + f.gutter - t.scroll_x + t.doc.col_of(orig, at).to_f32() * a.cell, f.text.y + ((line.to_f64() - t.scroll) * a.line_h().to_f64()).to_f32())
+}
+
+fn App.beside(a: App, files: Files, at: u64, w: f32, h: f32, above: bool) -> ui.Rect {
+    let (x, y) = a.spot(files, at)
+    let lh = a.line_h()
+    let floor = a.h - STATUS_H
+    let up = if above { y - h - 2.0 >= TABS_H } else { y + lh + 2.0 + h > floor && y - h > TABS_H }
+    box(std.num.max(std.num.min(x, a.w - w - 8.0), 4.0), if up { y - h - 2.0 } else { y + lh + 2.0 }, w, h)
+}
+
+pub fn App.choices_box(a: App, files: Files) -> ui.Rect {
+    let wide: u64 = 18
+    for k in a.choices.shown {
+        let it = a.choices.items[k]
+        wide = std.num.max(wide, std.text.str_width(it.label) + (if it.detail.is_empty() { 0 } else { std.num.min(std.text.str_width(it.detail), 40) + 3 }))
+    }
+    let rows = std.num.min(a.choices.shown.len(), CHOICE_ROWS)
+    a.beside(files, a.choices.start, std.num.min(wide, 76).to_f32() * a.cell + 22.0, rows.to_f32() * a.line_h() + 8.0, false)
+}
+
+pub fn App.tip_box(a: App, files: Files) -> ui.Rect {
+    let wide: u64 = 4
+    for s in a.tip.lines { wide = std.num.max(wide, std.text.str_width(s)) }
+    a.beside(files, a.tip.at, std.num.min(wide.to_f32() * a.cell + 24.0, a.w - 16.0), a.tip.lines.len().to_f32() * a.line_h() + 14.0, true)
+}
+
+fn App.press_choice(mut a: App, files: Files, x: f32, y: f32) -> bool {
+    if !a.choices.open || a.tabs.is_empty() { return false }
+    let r = a.choices_box(files)
+    if !inside(r, x, y) { return false }
+    let k = a.choices.top + (std.num.max(y - r.y - 4.0, 0.0) / a.line_h()).to_u64()
+    if k < a.choices.shown.len() {
+        a.choices.pick = k
+        a.accept_choice(files)
+    }
+    true
+}
+
+fn App.scroll_choices(mut a: App, x: f32, y: f32, dy: f32) -> bool {
+    if !a.choices.open || !inside(ui.Rect { x: 0.0, y: 0.0, w: a.w, h: a.h }, x, y) { return false }
+    let last = a.choices.shown.len().saturating_sub(CHOICE_ROWS)
+    if dy > 0.0 { a.choices.top = std.num.min(a.choices.top + 1, last) } else if dy < 0.0 { a.choices.top = a.choices.top.saturating_sub(1) }
+    true
+}
+
+fn App.under(a: App, files: Files) -> Option<u64> {
+    let f = a.frame()
+    if a.tabs.is_empty() || a.palette.open || !inside(f.text, a.hover_x, a.hover_y) || a.hover_x < f.text.x + f.gutter || a.hover_x > f.text.x + f.text.w - BAR_W { return .None }
+    let at = a.offset_at(files, a.hover_x, a.hover_y)
+    let (x, y) = a.spot(files, at)
+    if a.hover_y > y + a.line_h() || a.hover_x > x + a.cell * 2.0 { return .None }
+    .Some(at)
+}
+
+fn App.hovered(mut a: App, files: Files) {
+    if !a.tip.open || a.tip.call || inside(a.tip_box(files), a.hover_x, a.hover_y) { return }
+    let w = a.tabs[a.active].doc.word_at(files.view(a.active), a.tip.at)
+    if a.under(files) is .Some(at) { if at >= w.lo() && at <= w.hi() { return } }
+    a.tip = Tip {}
+}
+
+fn App.rested(mut a: App, files: Files) {
+    if a.tip.open || a.choices.open || !(a.drag is .Idle) { return }
+    let .Some(at) = a.under(files) else { return }
+    if !a.flags_at(at).is_empty() { a.show_tip(at, "", false) }
+    let orig = files.view(a.active)
+    if at < a.tabs[a.active].doc.buf.len() && is_word(a.tabs[a.active].doc.buf.byte(orig, at)) { let _ = a.ask_for(files, .Hover, at, "") }
+}
+
+fn App.start_rename(mut a: App, files: Files) {
+    let i = a.active
+    if !a.offers(.Rename) { a.ask_at(files, .Rename, 0); return }
+    let orig = files.view(i)
+    let w = a.tabs[i].doc.word_at(orig, a.tabs[i].doc.main().head)
+    let name: Vec<u8> = []
+    a.tabs[i].doc.buf.read(orig, w.lo(), w.hi(), mut name)
+    if name.is_empty() || !is_word(name[0]) { a.note = "Put the cursor on a name to rename it"; return }
+    a.show_palette(files, .Rename)
+    a.palette.field.insert([], name)
+    a.palette.field.select_all()
+}
+
+fn App.finish_rename(mut a: App, files: Files) {
+    let name = field_text(a.palette.field).trim()
+    if !name.is_empty() { let _ = a.ask_for(files, .Rename, a.tabs[a.active].doc.main().head, name) }
+}
+
+fn App.step_flag(mut a: App, files: Files, forward: bool) {
+    let i = a.active
+    let n = a.tabs[i].flags.len()
+    if n == 0 { a.note = "No problems in this file"; return }
+    let at = a.tabs[i].doc.main().head
+    let k = if forward { std.slice.partition_point(a.tabs[i].flags.view_of()) { f => f.from <= at } } else { std.slice.partition_point(a.tabs[i].flags.view_of()) { f => f.from < at } + n - 1 }
+    let to = a.tabs[i].flags[k % n].from
+    a.tabs[i].doc.set_carets([lancet.doc.Caret.at(to)])
+    a.reveal(files)
+    a.show_tip(to, "", false)
+}
+
+fn App.here(a: App, files: Files) -> Target {
+    let t = a.tabs[a.active]
+    let (line, col) = t.doc.buf.pos_of(files.view(a.active), t.doc.main().head, true)
+    Target { path: t.path.clone(), line, col, utf8: true }
+}
+
+fn App.leave(mut a: App, files: Files, to: Target) {
+    if !a.tabs.is_empty() && !a.tabs[a.active].path.is_empty() {
+        a.trail.push(a.here(files))
+        if a.trail.len() > 100 { let _ = a.trail.try_remove(0) }
+    }
+    a.effects.push(.Jump { to: to.clone() })
+}
+
+fn App.go_back(mut a: App) { if a.trail.try_pop() is .Some(to) { a.effects.push(.Jump { to }) } }
+
+pub fn App.land(mut a: App, files: Files, to: Target) {
+    if a.tabs.is_empty() || a.tabs[a.active].path != to.path { return }
+    let at = a.tabs[a.active].doc.buf.at_pos(files.view(a.active), to.line, to.col, to.utf8)
+    a.tabs[a.active].doc.set_carets([lancet.doc.Caret.at(at)])
+    a.reveal(files)
+}
+
+fn App.show_spots(mut a: App, files: Files, spots: Vec<lancet.lsp.Spot>, utf8: bool, symbols: bool) {
+    a.targets = [Target { path: s.path.clone(), line: s.at.line, col: s.at.col, utf8 } for s in spots]
+    a.show_palette(files, if symbols { .Symbols } else { .Places })
+    if symbols { a.set_items(files, [s.name.clone() for s in spots]) } else { a.effects.push(.Describe) }
+}
+
+fn App.current(a: App, w: lancet.lsp.Wait) -> bool {
+    !a.tabs.is_empty() && a.tabs[a.active].path == w.path && a.tabs[a.active].doc.version == w.version
+}
+
+pub fn App.hear(mut a: App, files: Files, k: u64, move news: Vec<lancet.lsp.News>) {
+    let utf8 = a.servers[k].utf8
+    a.heard = true
+    for n in news {
+        match n {
+            .Ready => a.sync(files, true)
+            .Problems { path, version, list } => a.set_flags(files, k, path, version, list)
+            .Items { wait, items, partial } => {
+                if a.tabs.is_empty() || a.tabs[a.active].path != wait.path || !(a.focus is .Text) || a.tabs[a.active].doc.carets.len() != 1 { continue }
+                let start = a.tabs[a.active].doc.word_from(files.view(a.active), a.tabs[a.active].doc.main().head)
+                if start != wait.at || items.is_empty() { continue }
+                a.choices = Choices { open: true, start, items: items.clone(), partial, utf8 }
+                a.refresh(files)
+            }
+            .Tip { wait, text } => {
+                if !a.current(wait) || a.choices.open || !(a.focus is .Text) { continue }
+                a.show_tip(wait.at, text, wait.ask is .Signature)
+            }
+            .Spots { wait, spots } => {
+                if !a.current(wait) { continue }
+                if spots.is_empty() {
+                    a.note = match wait.ask { .Definition => "No definition found", .References => "No references found", _ => "No symbols in this file" }
+                } else if wait.ask is .Definition && spots.len() == 1 {
+                    a.leave(files, Target { path: spots[0].path.clone(), line: spots[0].at.line, col: spots[0].at.col, utf8 })
+                } else { a.show_spots(files, spots, utf8, wait.ask is .Symbols) }
+            }
+            .Edits { wait, files: list } => {
+                if !a.current(wait) { a.note = "The text changed before ${a.servers[k].name} answered; try again"; continue }
+                a.incoming = list.clone()
+                a.incoming_utf8 = utf8
+                let from = a.active
+                for one in list { if !a.tabs.view_of().any({ t => t.path == one.path }) { a.effects.push(.Open { path: one.path.clone() }) } }
+                a.effects.push(.Apply { from })
+            }
+            .Failed { wait, text } => {
+                if wait.ask is .Start { a.note = "${a.servers[k].name} didn't start: $text" } else if wait.ask is .Rename | .Format | .Definition | .References { a.note = text.clone() }
+            }
+        }
+    }
+}
+
+fn App.set_flags(mut a: App, files: Files, k: u64, path: str, version: Option<u64>, list: Vec<lancet.lsp.Problem>) {
+    let .Some(i) = a.tabs.view_of().find_index({ t => t.path == path }) else { return }
+    let .Some(c) = a.servers[k].copy_of(path) else { return }
+    if (version ?? a.servers[k].copies[c].version) != a.tabs[i].doc.version { return }
+    let out: Vec<Flag> = []
+    for p in list {
+        let (from, to) = a.tabs[i].place(files.view(i), p.at, a.servers[k].utf8)
+        out.push(Flag { from, to, level: p.level, text: p.text.clone() })
+    }
+    out.sort_by { x, y => x.from.cmp(y.from) }
+    a.tabs[i].flags = move out
+}
+
+pub fn App.apply_incoming(mut a: App, files: Files, back: u64) {
+    let total: u64 = 0
+    let changed: u64 = 0
+    for one in std.mem.take(mut a.incoming) {
+        let .Some(i) = a.tabs.view_of().find_index({ t => t.path == one.path }) else { continue }
+        let orig = files.view(i)
+        let list: Vec<lancet.doc.Swap> = []
+        for e in one.edits {
+            let (from, to) = a.tabs[i].place(orig, e.at, a.incoming_utf8)
+            let text = e.text.replace("\r\n", "\n")
+            if a.tabs[i].doc.crlf { text = text.replace("\n", "\r\n") }
+            list.push(lancet.doc.Swap { from, to, text: std.bytes.of_str(text) })
+        }
+        if list.is_empty() { continue }
+        total += list.len()
+        if !a.tabs[i].doc.swap_all(orig, move list) { a.note = "The language server sent edits that overlap; ${a.tabs[i].name} is unchanged"; return }
+        changed += 1
+        a.active = i
+        a.after(files, false)
+    }
+    a.select_tab(files, back)
+    if !a.tabs.is_empty() { a.reveal(files) }
+    a.note = if total == 0 { "Nothing to change" } else if changed == 1 { "Changed $total places" } else { "Changed $total places in $changed files; save them with ⌘S" }
+}

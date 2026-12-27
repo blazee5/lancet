@@ -5,6 +5,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let a = lancet.app.App.new(lancet.theme.default_dark())
         let files = lancet.app.Files.new()
+        let links = lancet.serve.Links.new()
         let shelf = lancet.io.find_themes(std.os.env("HOME") ?? "")
         let sh = ui.Window.open(a.w, a.h, "lancet", ui.tokens.Theme.Dark, ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(a.w, a.h) }.headless_mode(.Retina2x))
         let w = ui.Scene.open<lancet.app.Msg>(256, a.w, a.h)
@@ -15,6 +16,20 @@ pub fn main() -> u8 {
             } else if arg.starts_with("key:") {
                 let (key, mods) = lancet.keys.parse(arg[4..arg.len()]) ?? (ui.KeyIn.Escape, ui.Mods {})
                 input(mut a, files, .Key { key, repeat: false }, 0.0, 0.0, mods)
+            } else if arg.starts_with("wait:") {
+                let until = std.perf.now_ns() + (std.num.parse_u64(arg[5..arg.len()]) ?? 0) * 1_000_000
+                while std.perf.now_ns() < until {
+                    lancet.serve.attach(mut a, mut links)
+                    lancet.serve.pump(mut a, files, mut links)
+                    lancet.app.update(mut a, files, .Poll)
+                    if !a.effects.is_empty() { break }
+                    std.time.sleep(std.time.millis(16))
+                }
+            } else if arg.starts_with("hover:") {
+                let spot = arg[6..arg.len()].clone()
+                let p = spot.split(",")
+                input(mut a, files, .Move, (std.num.parse_u64(p[0]) ?? 0).to_f32(), (std.num.parse_u64(p[1]) ?? 0).to_f32(), ui.Mods {})
+                lancet.app.update(mut a, files, .Rest)
             } else if arg.starts_with("type:") {
                 input(mut a, files, .Text { text: arg[5..arg.len()].clone() }, 0.0, 0.0, ui.Mods {})
             } else if arg.starts_with("click:") {
@@ -36,6 +51,12 @@ pub fn main() -> u8 {
                         let ok = lancet.io.write(mut a, files, ix)
                         std.sys.Stdio.eprintln("save $ok in ${(std.perf.now_ns() - from) / 1_000_000} ms")
                     }
+                    .Jump { to } => {
+                        lancet.io.open(mut a, mut files, to.path)
+                        a.land(files, to)
+                    }
+                    .Describe => lancet.io.describe(mut a, files)
+                    .Apply { from } => a.apply_incoming(files, from)
                     _ => ()
                 }
             }
@@ -48,6 +69,7 @@ pub fn main() -> u8 {
         let ok = sh.screenshot(args[0])
         std.sys.Stdio.eprintln("frame ${ns / 1000} us, saved $ok")
         sh.close()
+        links.close()
         files.close()
         0
     }

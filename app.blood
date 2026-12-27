@@ -27,6 +27,12 @@ pub struct Tab {
     pub scroll_x: f32 = 0.0
     pub disk_ns: u64 = 0
     pub stale: bool = false
+    pub server: Option<u64> = .None
+    pub asked: bool = false
+    pub flags: Vec<Flag> = []
+    pub settled: u64 = 0
+    pub quiet: u64 = 0
+    pub length: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -58,7 +64,7 @@ pub struct Find {
 pub enum Phase { Tail, Head, Done }
 
 @derive(Copy, Eq)
-pub enum Mode { Files, Commands, Line, Themes }
+pub enum Mode { Files, Commands, Line, Themes, Places, Symbols, Rename }
 
 pub struct Palette {
     pub open: bool = false
@@ -74,6 +80,7 @@ pub struct Node { pub path: str, pub name: str, pub depth: u64, pub dir: bool, p
 pub enum Effect {
     Open { path: str }, PickFile, PickFolder, Close { ix: u64 }, Save { ix: u64 }, SaveAs { ix: u64 }
     Copy { text: str }, Paste, List { path: str }, Walk, Themes, Theme { name: str }, CheckDisk, Quit
+    Jump { to: Target }, Describe, Apply { from: u64 }, Restart
 }
 
 pub struct App {
@@ -101,9 +108,18 @@ pub struct App {
     pub note: str = ""
     pub composing: str = ""
     pub effects: Vec<Effect> = []
+    pub servers: Vec<lancet.lsp.Server> = []
+    pub choices: Choices = Choices {}
+    pub tip: Tip = Tip {}
+    pub targets: Vec<Target> = []
+    pub trail: Vec<Target> = []
+    pub incoming: Vec<lancet.lsp.FileEdits> = []
+    pub incoming_utf8: bool = false
+    pub rest_at: u64 = 0
+    pub heard: bool = false
 }
 
-pub enum Msg { Input(ui.InputEvent), Info(ui.WindowInfo), Blink, Close }
+pub enum Msg { Input(ui.InputEvent), Info(ui.WindowInfo), Blink, Close, Poll, Rest }
 
 enum Act {
     Move { m: lancet.doc.Motion, extend: bool }, Delete(lancet.doc.Motion), Type(str), Paste(str), Newline, Tab, Outdent
@@ -193,6 +209,7 @@ fn App.act(mut a: App, files: Files, what: Act) {
             if a.tabs.is_empty() { return }
             act(mut a.tabs[a.active].doc, files.view(a.active), what, false)
             a.after(files, !(what is .SelectAll))
+            a.suggest(files, what)
         }
         .Find => {
             act(mut a.find.field, [], what, true)
@@ -228,6 +245,7 @@ pub fn App.after(mut a: App, files: Files, show: bool) {
     let orig = files.view(a.active)
     let low = a.tabs[a.active].doc.low
     if low != std.u64.MAX {
+        a.tabs[a.active].shift_flags(low)
         let line = a.tabs[a.active].doc.buf.line_of(orig, low)
         a.tabs[a.active].hl.forget(line)
         a.tabs[a.active].doc.low = std.u64.MAX
@@ -269,6 +287,7 @@ fn App.scroll_to(mut a: App, top: f64) {
 
 pub fn App.run(mut a: App, files: Files, c: lancet.keys.Command) {
     a.blink = 0
+    a.hush()
     match c {
         .New => { a.effects.push(.Open { path: "" }); return }
         .Open => { a.effects.push(.PickFile); return }
@@ -293,6 +312,8 @@ pub fn App.run(mut a: App, files: Files, c: lancet.keys.Command) {
         .ZoomReset => { a.font_pt = 13.0; return }
         _ => ()
     }
+    if c is .Back { a.go_back(); return }
+    if c is .RestartServers { a.effects.push(.Restart); return }
     if a.tabs.is_empty() { return }
     let ix = a.active
     let orig = files.view(ix)
@@ -304,6 +325,14 @@ pub fn App.run(mut a: App, files: Files, c: lancet.keys.Command) {
         .NextTab => a.select_tab(files, (ix + 1) % n)
         .PrevTab => a.select_tab(files, (ix + n - 1) % n)
         .GoToLine => a.show_palette(files, .Line)
+        .Suggest => a.complete(files, true)
+        .Hover => a.ask_at(files, .Hover, a.tabs[ix].doc.main().head)
+        .Definition | .References => a.ask_at(files, if c is .Definition { .Definition } else { .References }, a.tabs[ix].doc.main().head)
+        .Symbols => a.ask_at(files, .Symbols, 0)
+        .Format => a.ask_at(files, .Format, 0)
+        .Rename => a.start_rename(files)
+        .NextProblem => a.step_flag(files, true)
+        .PrevProblem => a.step_flag(files, false)
         .Find | .Replace => a.open_find(files, c is .Replace)
         .FindNext => a.step_hit(files, true)
         .FindPrev => a.step_hit(files, false)
@@ -334,6 +363,7 @@ pub fn App.select_tab(mut a: App, files: Files, ix: u64) {
     a.active = ix
     a.focus = .Text
     a.drag = .Idle
+    a.hush()
     if a.find.open { a.research(files, false) }
 }
 
@@ -480,13 +510,14 @@ fn App.add_all(mut a: App, files: Files) {
 }
 
 fn App.show_palette(mut a: App, files: Files, mode: Mode) {
+    a.hush()
     a.palette = Palette { open: true, mode, field: lancet.doc.Doc.new([]) }
     a.focus = .Palette
     match mode {
         .Files => a.effects.push(.Walk)
         .Themes => a.effects.push(.Themes)
         .Commands => for b in a.bindings { a.palette.items.push(b.title.clone()) }
-        .Line => ()
+        .Line | .Places | .Symbols | .Rename => ()
     }
     a.refilter(files)
 }
@@ -510,6 +541,7 @@ fn App.refilter(mut a: App, files: Files) {
         }
         return
     }
+    if a.palette.mode is .Rename { return }
     if q.is_empty() {
         for i in 0..std.num.min(a.palette.items.len(), 200) { a.palette.shown.push(i) }
         return
@@ -522,13 +554,15 @@ fn App.accept(mut a: App, files: Files) {
     let mode = a.palette.mode
     a.palette.open = false
     a.focus = .Text
+    if mode is .Rename { a.finish_rename(files); return }
     if a.palette.pick >= a.palette.shown.len() { return }
     let i = a.palette.shown[a.palette.pick]
     match mode {
         .Files => a.effects.push(.Open { path: std.path.join(a.root, a.palette.items[i]) })
         .Commands => a.run(files, a.bindings[i].run)
         .Themes => a.effects.push(.Theme { name: a.palette.items[i].clone() })
-        .Line => ()
+        .Places | .Symbols => a.leave(files, a.targets[i].clone())
+        .Line | .Rename => ()
     }
 }
 
@@ -590,6 +624,8 @@ fn App.unit_at(a: App, files: Files, at: u64, unit: Unit) -> lancet.doc.Caret {
 fn App.press(mut a: App, files: Files, x: f32, y: f32, clicks: u64, mods: ui.Mods) {
     let f = a.frame()
     a.blink = 0
+    if a.press_choice(files, x, y) { return }
+    a.hush()
     if a.palette.open {
         if !inside(f.popup, x, y) { a.palette.open = false; a.focus = .Text; return }
         if y > f.popup.y + 44.0 {
@@ -633,6 +669,7 @@ fn App.press(mut a: App, files: Files, x: f32, y: f32, clicks: u64, mods: ui.Mod
     } else {
         a.tabs[a.active].doc.set_carets([c])
     }
+    if mods.cmd && !mods.shift && !mods.opt { a.ask_at(files, .Definition, at); return }
     a.drag = .Select { unit, base: if mods.shift { lancet.doc.Caret.at(c.anchor) } else { c } }
 }
 
@@ -710,7 +747,7 @@ fn App.moved(mut a: App, files: Files, x: f32, y: f32) {
     a.hover_x = x
     a.hover_y = y
     match a.drag {
-        .Idle => ()
+        .Idle => a.hovered(files)
         .Side => a.side_w = std.num.max(std.num.min(x, a.w - 300.0), 140.0)
         .Bar { grab } => a.drag_bar(y, grab)
         .Select { unit, base } => {
@@ -733,6 +770,8 @@ fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, precise: bool) {
     let f = a.frame()
     let k: f32 = if precise { 1.0 } else { a.line_h() * 3.0 }
     if a.palette.open { return }
+    if a.scroll_choices(x, y, dy) { return }
+    a.hush()
     if inside(f.side, x, y) {
         let most = std.num.max(a.tree.len().to_f32() * ROW_H - f.side.h + TABS_H + 40.0, 0.0)
         a.tree_scroll = std.num.max(std.num.min(a.tree_scroll + dy * k, most), 0.0)
@@ -748,6 +787,11 @@ fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32, precise: bool) {
 
 fn App.key(mut a: App, files: Files, key: ui.KeyIn, mods: ui.Mods) {
     a.composing = ""
+    if a.choice_key(files, key, mods) { return }
+    if a.tip.open && !(a.tip.call && !(key is .Escape)) {
+        a.tip = Tip {}
+        if key is .Escape { return }
+    }
     if key is .Escape {
         if a.palette.open { a.palette.open = false; a.focus = .Text; return }
         if a.focus is .Text && !a.tabs.is_empty() && a.tabs[a.active].doc.carets.len() > 1 {
@@ -832,11 +876,16 @@ pub fn update(mut a: App, files: Files, move m: Msg) {
         }
         .Blink => a.blink += 1
         .Close => a.effects.push(.Quit)
+        .Poll => a.sync(files, false)
+        .Rest => { a.rest_at = 0; a.rested(files) }
         .Input(ev) => {
             if ev.rect.w > 0.0 { a.w = ev.rect.w; a.h = ev.rect.h }
             match ev.kind {
                 .Down { button, clicks } => if button is .Left { a.press(files, ev.x, ev.y, clicks.to_u64(), ev.mods) }
-                .Move => a.moved(files, ev.x, ev.y)
+                .Move => {
+                    a.rest_at = ev.time_ns + REST_NS
+                    a.moved(files, ev.x, ev.y)
+                }
                 .Up { .. } | .Cancel => a.drag = .Idle
                 .Wheel { dx, dy, precise } => a.wheel(ev.x, ev.y, dx, dy, precise)
                 .Key { key, .. } => a.key(files, key, ev.mods)

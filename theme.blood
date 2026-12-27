@@ -27,6 +27,8 @@ pub struct Theme {
     pub field: ui.Color
     pub accent: ui.Color
     pub dim: ui.Color
+    pub error: ui.Color
+    pub warning: ui.Color
     pub tones: Vec<ui.Color>
 }
 
@@ -214,6 +216,7 @@ pub fn Raw.finish(r: Raw, name: str) -> Theme {
         popup: r.pick("quickInput.background editorWidget.background dropdown.background", side)
         field: r.pick("input.background", ui.Color.mix_srgb(bg, fg, 0.08))
         accent, dim: r.pick("tab.inactiveForeground descriptionForeground", ui.Color.mix_srgb(bg, fg, 0.55))
+        error: r.pick("editorError.foreground errorForeground", ui.Color.from_rgb(0xf14c4c, 1.0)), warning: r.pick("editorWarning.foreground", ui.Color.from_rgb(0xcca700, 1.0))
         tones: move tones
     })
 }
@@ -228,6 +231,7 @@ pub fn default_dark() -> Theme {
         hit: c(0xe5b454).with_alpha(0.28), hit_on: c(0xe5b454).with_alpha(0.6)
         side: c(0x101215), side_fg: c(0xa4aab6), row_on: c(0x262b34), tabs: c(0x101215), tab_on: c(0x14161a), tab_fg: c(0xe6e9ef)
         border: c(0x23272f), popup: c(0x1b1e24), field: c(0x101215), accent: c(0xff6b5e), dim: c(0x737a88)
+        error: c(0xff5f56), warning: c(0xe5b454)
         tones: [fg, fg, c(0xff7b72), c(0x9ece8a), c(0x5f6675), c(0xe5b454), c(0x6cc4d6), c(0x7fb0ff), c(0xd4b8ff), c(0xe9c7a1), fg, c(0xe5b454), c(0x8f97a6), c(0x7d8594), c(0x9ece8a), c(0xff7b72), c(0x5f6675)]
     })
 }
@@ -240,6 +244,7 @@ pub fn default_light() -> Theme {
         hit: c(0xf0b429).with_alpha(0.32), hit_on: c(0xf0b429).with_alpha(0.7)
         side: c(0xf3f3f1), side_fg: c(0x4b515b), row_on: c(0xe2e3e2), tabs: c(0xf3f3f1), tab_on: c(0xfcfcfb), tab_fg: c(0x24292f)
         border: c(0xe1e2e0), popup: c(0xffffff), field: c(0xf3f3f1), accent: c(0xd63a2b), dim: c(0x868c96)
+        error: c(0xd1242f), warning: c(0xb7791f)
         tones: [fg, fg, c(0xc2342b), c(0x2f7d32), c(0x8b919b), c(0xa15c00), c(0x0b7285), c(0x1f5fcc), c(0x7a3fc4), c(0x8a4b08), fg, c(0xa15c00), c(0x5b626d), c(0x6b727d), c(0x2f7d32), c(0xc2342b), c(0x8b919b)]
     })
 }

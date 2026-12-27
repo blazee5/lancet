@@ -38,6 +38,12 @@ fn drain(mut a: App, mut files: Files) needs { std.sys.Fs } {
             .List { path } => lancet.io.list(mut a, path)
             .Walk => a.set_items(files, ["src/main.rs", "src/lib.rs", "readme.md"])
             .CheckDisk => lancet.io.check_disk(mut a, mut files)
+            .Jump { to } => {
+                lancet.io.open(mut a, mut files, to.path)
+                a.land(files, to)
+            }
+            .Describe => lancet.io.describe(mut a, files)
+            .Apply { from } => a.apply_incoming(files, from)
             _ => ()
         }
     }

@@ -1,0 +1,198 @@
+namespace lancet.app
+
+fn frame_of(body: str) -> Vec<u8> { std.bytes.of_str("Content-Length: ${body.len()}\r\n\r\n$body") }
+
+fn sent(mut s: lancet.lsp.Server) -> str { std.text.from_utf8(std.mem.take(mut s.out)) ?? "" }
+
+fn say(mut a: App, files: Files, body: str) {
+    let news = a.servers[0].take(frame_of(body))
+    a.hear(files, 0, move news)
+}
+
+fn reply(mut a: App, files: Files, ask: lancet.lsp.Ask, result: str) {
+    let k = a.servers[0].waiting.view_of().find_index({ w => w.ask == ask }) ?? 0
+    let id = a.servers[0].waiting[k].id
+    say(mut a, files, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+fn served(mut a: App, mut files: Files, path: str, encoding: str) needs { std.sys.Fs } {
+    lancet.io.open(mut a, mut files, path)
+    a.servers.push(lancet.lsp.Server.start("fake", ["fake"], "/p", 1))
+    a.tabs[a.active].server = .Some(0)
+    reply(mut a, files, .Start, "{\"capabilities\":{\"positionEncoding\":\"$encoding\",\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"hoverProvider\":true,\"definitionProvider\":{},\"renameProvider\":true,\"documentFormattingProvider\":false}}")
+}
+
+test "messages survive any split and a broken header stops the server" {
+    let body = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///a%20%D1%8F.go\",\"version\":3,\"diagnostics\":[{\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":4}},\"message\":\"bad\"}]}}"
+    let all = frame_of(body)
+    all.push_bytes(frame_of(body))
+    for cut in 0..all.len() {
+        let s = lancet.lsp.Server.start("fake", ["fake"], "/", 1)
+        let first = s.take(all[0..cut])
+        let second = s.take(all[cut..all.len()])
+        assert first.len() + second.len() == 2
+        if second.is_empty() { continue }
+        let .Problems { path, version, list } = second[0] else { assert false; continue }
+        assert path == "/a я.go" && version == .Some(3) && list[0].text == "bad" && list[0].level == 1
+    }
+    let s = lancet.lsp.Server.start("fake", ["fake"], "/", 1)
+    assert s.take("nonsense\r\n\r\n").is_empty()
+    assert s.phase is .Gone
+}
+
+test "file addresses go there and back" {
+    for p in ["/a b/я#1?.rs", "/plain.go", "/100%/x+y.c"] { assert lancet.lsp.path_of(lancet.lsp.uri_of(p)) == p }
+}
+
+test "columns count UTF-16 units or bytes as the server asks" {
+    let text = "x\naя😀b\r\n"
+    let b = lancet.text.Buffer.new(text)
+    assert b.pos_of(text, 9, false) == (1, 4)
+    assert b.pos_of(text, 9, true) == (1, 7)
+    assert b.at_pos(text, 1, 4, false) == 9
+    assert b.at_pos(text, 1, 7, true) == 9
+    assert b.at_pos(text, 1, 99, false) == 10
+    assert b.at_pos(text, 77, 0, true) == text.len()
+}
+
+test "the server is told about opening, edits, saving and closing" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/p.go", "one")?
+        let a = start()
+        let files = Files.new()
+        served(mut a, mut files, "/p.go", "utf-16")
+        assert sent(mut a.servers[0]).contains("textDocument/didOpen")
+        write_text(mut a, files, " ")
+        update(mut a, files, .Poll)
+        assert sent(mut a.servers[0]).is_empty() && a.is_busy()
+        for _ in 0..SETTLE { update(mut a, files, .Poll) }
+        let edit = sent(mut a.servers[0])
+        assert edit.contains("didChange") && edit.contains("\"text\":\" one\"")
+        press_key(mut a, files, "cmd+s")
+        drain(mut a, mut files)
+        a.tabs[0].disk_ns += 1
+        update(mut a, files, .Poll)
+        assert sent(mut a.servers[0]).contains("didSave")
+        press_key(mut a, files, "cmd+w")
+        drain(mut a, mut files)
+        update(mut a, files, .Poll)
+        assert sent(mut a.servers[0]).contains("didClose")
+        files.close()
+    }
+}
+
+test "problems follow the text and answers about old text are ignored" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/p.go", "aa\nbb cc\n")?
+        let a = start()
+        let files = Files.new()
+        served(mut a, mut files, "/p.go", "utf-8")
+        let mark = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p.go\",\"version\":0,\"diagnostics\":[{\"severity\":2,\"range\":{\"start\":{\"line\":1,\"character\":3},\"end\":{\"line\":1,\"character\":5}},\"message\":\"odd\"}]}}"
+        say(mut a, files, mark)
+        assert a.tabs[0].flags[0].from == 6 && a.tabs[0].flags[0].to == 8
+        write_text(mut a, files, "xyz")
+        assert a.tabs[0].flags[0].from == 9 && a.tabs[0].flags[0].to == 11
+        say(mut a, files, mark)
+        assert a.tabs[0].flags[0].from == 9
+        press_key(mut a, files, "cmd+z")
+        assert a.tabs[0].flags[0].from == 6
+        press_key(mut a, files, "f8")
+        assert a.tabs[0].doc.main() == lancet.doc.Caret.at(6)
+        assert a.tip.lines == ["odd"]
+        press_key(mut a, files, "right")
+        write_text(mut a, files, "!")
+        assert a.tabs[0].flags.is_empty()
+        files.close()
+    }
+}
+
+test "a completion replaces the word, adds its import and undoes in one step" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/p.go", "top\nfmt")?
+        let a = start()
+        let files = Files.new()
+        served(mut a, mut files, "/p.go", "utf-16")
+        press_key(mut a, files, "cmd+down")
+        write_text(mut a, files, ".")
+        write_text(mut a, files, "P")
+        reply(mut a, files, .Complete, "{\"isIncomplete\":false,\"items\":[{\"label\":\"Scan\",\"sortText\":\"0\"},{\"label\":\"Println\",\"sortText\":\"1\",\"textEdit\":{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":5}},\"newText\":\"Println\"},\"additionalTextEdits\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"newText\":\"import\\n\"}]}]}")
+        assert a.choices.open && a.choices.shown == [1]
+        write_text(mut a, files, "r")
+        press_key(mut a, files, "enter")
+        assert body(a, files) == "import\ntop\nfmt.Println"
+        assert a.tabs[0].doc.main() == lancet.doc.Caret.at(22)
+        press_key(mut a, files, "cmd+z")
+        assert body(a, files) == "top\nfmt.Pr"
+        files.close()
+    }
+}
+
+test "without a server words from the file complete on tab and enter stays a new line" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/p.py", "lantern = 1\n")?
+        let a = start()
+        let files = Files.new()
+        lancet.io.open(mut a, mut files, "/p.py")
+        press_key(mut a, files, "cmd+down")
+        write_text(mut a, files, "l")
+        assert !a.choices.open
+        write_text(mut a, files, "a")
+        assert a.choices.open
+        press_key(mut a, files, "enter")
+        assert body(a, files) == "lantern = 1\nla\n"
+        write_text(mut a, files, "la")
+        write_text(mut a, files, "n")
+        press_key(mut a, files, "tab")
+        assert body(a, files) == "lantern = 1\nla\nlantern"
+        files.close()
+    }
+}
+
+test "go to definition opens the other file and back returns" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/p.go", "call()")?
+        std.sys.write_text("/q.go", "\n  func call")?
+        let a = start()
+        let files = Files.new()
+        served(mut a, mut files, "/p.go", "utf-16")
+        press_key(mut a, files, "right")
+        press_key(mut a, files, "f12")
+        reply(mut a, files, .Definition, "[{\"uri\":\"file:///q.go\",\"range\":{\"start\":{\"line\":1,\"character\":7},\"end\":{\"line\":1,\"character\":11}}}]")
+        drain(mut a, mut files)
+        assert a.tabs[a.active].path == "/q.go" && a.tabs[a.active].doc.main() == lancet.doc.Caret.at(8)
+        press_key(mut a, files, "ctrl+-")
+        drain(mut a, mut files)
+        assert a.tabs[a.active].path == "/p.go" && a.tabs[a.active].doc.main() == lancet.doc.Caret.at(1)
+        press_key(mut a, files, "shift+alt+f")
+        assert a.note == "fake can't do this"
+        files.close()
+    }
+}
+
+test "rename changes every file, open or not, and refuses overlapping edits" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/p.go", "old + old")?
+        std.sys.write_text("/q.go", "old")?
+        let a = start()
+        let files = Files.new()
+        served(mut a, mut files, "/p.go", "utf-16")
+        press_key(mut a, files, "f2")
+        assert field_text(a.palette.field) == "old"
+        write_text(mut a, files, "new")
+        press_key(mut a, files, "enter")
+        assert sent(mut a.servers[0]).contains("\"newName\":\"new\"")
+        let one = "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":3}},\"newText\":\"new\"}"
+        let two = "{\"range\":{\"start\":{\"line\":0,\"character\":6},\"end\":{\"line\":0,\"character\":9}},\"newText\":\"new\"}"
+        reply(mut a, files, .Rename, "{\"changes\":{\"file:///p.go\":[$two,$one],\"file:///q.go\":[$one]}}")
+        drain(mut a, mut files)
+        assert a.active == 0 && body(a, files) == "new + new"
+        assert a.tabs[1].path == "/q.go" && a.tabs[1].doc.is_dirty()
+        press_key(mut a, files, "f2")
+        write_text(mut a, files, "z")
+        press_key(mut a, files, "enter")
+        reply(mut a, files, .Rename, "{\"changes\":{\"file:///p.go\":[$one,$one]}}")
+        drain(mut a, mut files)
+        assert body(a, files) == "new + new"
+        files.close()
+    }
+}

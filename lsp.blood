@@ -1,0 +1,414 @@
+namespace lancet.lsp
+
+@derive(Copy, Eq)
+pub enum Ask { Start, Complete, Hover, Signature, Definition, References, Symbols, Rename, Format }
+
+@derive(Copy, Eq)
+pub enum Phase { Starting, Ready, Gone }
+
+@derive(Copy, Eq)
+pub struct Range { pub line: u64, pub col: u64, pub end_line: u64, pub end_col: u64 }
+
+pub struct Problem { pub at: Range, pub level: u64, pub text: str }
+
+pub struct Item { pub label: str, pub detail: str, pub filter: str, pub order: str, pub text: str, pub at: Option<Range>, pub more: Vec<Edit> }
+
+pub struct Edit { pub at: Range, pub text: str }
+
+pub struct FileEdits { pub path: str, pub edits: Vec<Edit> }
+
+pub struct Spot { pub path: str, pub at: Range, pub name: str }
+
+pub struct Wait { pub id: u64, pub ask: Ask, pub path: str, pub version: u64, pub at: u64 }
+
+pub enum News {
+    Ready
+    Problems { path: str, version: Option<u64>, list: Vec<Problem> }
+    Items { wait: Wait, items: Vec<Item>, partial: bool }
+    Tip { wait: Wait, text: str }
+    Spots { wait: Wait, spots: Vec<Spot> }
+    Edits { wait: Wait, files: Vec<FileEdits> }
+    Failed { wait: Wait, text: str }
+}
+
+pub struct Copy { pub path: str, pub version: u64, pub disk_ns: u64 }
+
+pub struct Server {
+    pub name: str
+    pub command: Vec<str>
+    pub root: str
+    pub phase: Phase = .Starting
+    pub out: Vec<u8> = []
+    pub utf8: bool = false
+    pub waiting: Vec<Wait> = []
+    pub copies: Vec<Copy> = []
+    pub triggers: Vec<u8> = []
+    pub can: Vec<Ask> = []
+    priv inbox: Vec<u8> = []
+    priv last_id: u64 = 0
+}
+
+pub fn uri_of(path: str) -> str {
+    let out = "file://"
+    std.enc.push_percent(mut out, path, .Path)
+    out
+}
+
+pub fn path_of(uri: str) -> str {
+    if !uri.starts_with("file://") { return "" }
+    let raw = std.enc.percent_decode_bytes(uri[7..uri.len()]) catch { std.Malformed { .. } => return "" }
+    std.text.from_utf8(raw) ?? ""
+}
+
+fn quote(s: str) -> str { std.json.encode(s.clone()) }
+
+fn Server.post(mut s: Server, body: str) {
+    let head = "Content-Length: ${body.len()}\r\n\r\n"
+    s.out.push_bytes(head)
+    s.out.push_bytes(body)
+}
+
+fn Server.notify(mut s: Server, method: str, params: str) { s.post("{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}") }
+
+fn Server.request(mut s: Server, method: str, params: str, ask: Ask, path: str, version: u64, at: u64) {
+    s.last_id += 1
+    s.waiting.push(Wait { id: s.last_id, ask, path: path.clone(), version, at })
+    s.post("{\"jsonrpc\":\"2.0\",\"id\":${s.last_id},\"method\":\"$method\",\"params\":$params}")
+}
+
+const ABILITIES: str = "{\"general\":{\"positionEncodings\":[\"utf-8\",\"utf-16\"]},\"window\":{\"workDoneProgress\":false},\"workspace\":{\"workspaceEdit\":{\"documentChanges\":true}},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"completion\":{\"completionItem\":{\"snippetSupport\":false}},\"hover\":{\"contentFormat\":[\"plaintext\",\"markdown\"]},\"signatureHelp\":{\"signatureInformation\":{\"activeParameterSupport\":true}},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"publishDiagnostics\":{\"versionSupport\":true},\"definition\":{\"linkSupport\":true}}}"
+
+pub fn Server.start(name: str, command: Vec<str>, root: str, pid: u32) -> Server {
+    let s = Server { name: name.clone(), command: command.clone(), root: root.clone() }
+    let uri = quote(uri_of(root))
+    let folder = quote(std.path.file_name(root) ?? root.clone())
+    s.request("initialize", "{\"processId\":$pid,\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":$folder}],\"capabilities\":$ABILITIES}", .Start, "", 0, 0)
+    s
+}
+
+pub fn Server.offers(s: Server, ask: Ask) -> bool { s.phase is .Ready && s.can.contains(ask) }
+
+pub fn Server.is_waiting(s: Server, ask: Ask) -> bool { s.waiting.view_of().any({ w => w.ask == ask }) }
+
+pub fn Server.copy_of(s: Server, path: str) -> Option<u64> { s.copies.view_of().find_index({ c => c.path == path }) }
+
+pub fn Server.open(mut s: Server, path: str, lang: str, version: u64, disk_ns: u64, text: str) {
+    s.copies.push(Copy { path: path.clone(), version, disk_ns })
+    s.notify("textDocument/didOpen", "{\"textDocument\":{\"uri\":${quote(uri_of(path))},\"languageId\":\"$lang\",\"version\":$version,\"text\":${quote(text)}}}")
+}
+
+pub fn Server.change(mut s: Server, k: u64, version: u64, text: str) {
+    s.copies[k].version = version
+    s.notify("textDocument/didChange", "{\"textDocument\":{\"uri\":${quote(uri_of(s.copies[k].path))},\"version\":$version},\"contentChanges\":[{\"text\":${quote(text)}}]}")
+}
+
+pub fn Server.saved(mut s: Server, k: u64, disk_ns: u64) {
+    s.copies[k].disk_ns = disk_ns
+    s.notify("textDocument/didSave", "{\"textDocument\":{\"uri\":${quote(uri_of(s.copies[k].path))}}}")
+}
+
+pub fn Server.shut(mut s: Server, k: u64) {
+    s.notify("textDocument/didClose", "{\"textDocument\":{\"uri\":${quote(uri_of(s.copies[k].path))}}}")
+    let _ = s.copies.try_remove(k)
+}
+
+fn method_of(ask: Ask) -> str {
+    match ask {
+        .Start => "initialize"
+        .Complete => "textDocument/completion"
+        .Hover => "textDocument/hover"
+        .Signature => "textDocument/signatureHelp"
+        .Definition => "textDocument/definition"
+        .References => "textDocument/references"
+        .Symbols => "textDocument/documentSymbol"
+        .Rename => "textDocument/rename"
+        .Format => "textDocument/formatting"
+    }
+}
+
+pub fn Server.ask(mut s: Server, ask: Ask, path: str, version: u64, at: u64, line: u64, col: u64, more: str) {
+    let old: Vec<u64> = [w.id for w in s.waiting if w.ask == ask]
+    for id in old { s.notify("$/cancelRequest", "{\"id\":$id}") }
+    let doc = "\"textDocument\":{\"uri\":${quote(uri_of(path))}}"
+    let spot = "\"position\":{\"line\":$line,\"character\":$col}"
+    let params = match ask {
+        .Symbols | .Start => "{$doc}"
+        .Format => "{$doc,\"options\":$more}"
+        .References => "{$doc,$spot,\"context\":{\"includeDeclaration\":true}}"
+        .Rename => "{$doc,$spot,\"newName\":${quote(more)}}"
+        _ => "{$doc,$spot}"
+    }
+    let kept: Vec<Wait> = []
+    for w in std.mem.take(mut s.waiting) { if w.ask != ask { kept.push(w.clone()) } }
+    s.waiting = move kept
+    s.request(method_of(ask), params, ask, path, version, at)
+}
+
+pub fn Server.stop(mut s: Server) {
+    s.phase = .Gone
+    s.waiting.clear()
+    s.copies.clear()
+    s.out.clear()
+    s.can.clear()
+}
+
+fn length_of(head: [u8]) -> Option<u64> {
+    let text = std.text.from_utf8_slice(head) catch { std.Malformed { .. } => return .None }
+    for line in text.split("\r\n") {
+        if line.lower().starts_with("content-length:") {
+            let n = std.num.parse_u64(line[15..line.len()].trim()) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+pub fn Server.take(mut s: Server, bytes: [u8]) -> Vec<News> {
+    s.inbox.push_bytes(bytes)
+    let out: Vec<News> = []
+    let used: u64 = 0
+    loop {
+        let end = std.bytes.find(s.inbox, used, s.inbox.len(), "\r\n\r\n")
+        if end >= s.inbox.len() { break }
+        let .Some(n) = length_of(s.inbox[used..end]) else {
+            s.stop()
+            s.inbox.clear()
+            return out
+        }
+        let from = end + 4
+        if n > s.inbox.len() - from { break }
+        let body = s.inbox[from..from + n].to_vec()
+        used = from + n
+        let v = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => continue }
+        s.read(v, mut out)
+    }
+    s.inbox.consume(used)
+    out
+}
+
+fn word(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+fn count(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 } }
+
+fn Server.read(mut s: Server, v: std.json.Value, mut out: Vec<News>) {
+    let method = word(v, "method")
+    if !method.is_empty() {
+        if v.get_view("id") is .Some(id) { s.answer(id.encode(), method, v); return }
+        if method == "textDocument/publishDiagnostics" { if v.get_view("params") is .Some(p) { problems(p, mut out) } }
+        return
+    }
+    let id = count(v, "id")
+    let .Some(k) = s.waiting.view_of().find_index({ w => w.id == id }) else { return }
+    let wait = s.waiting[k].clone()
+    let _ = s.waiting.try_remove(k)
+    if v.get_view("error") is .Some(e) {
+        if wait.ask is .Start { s.stop() }
+        out.push(.Failed { wait, text: word(e, "message") })
+        return
+    }
+    let .Some(r) = v.get_view("result") else { return }
+    match wait.ask {
+        .Start => { s.began(r); out.push(.Ready) }
+        .Complete => {
+            let partial = if r.get_view("isIncomplete") is .Some(p) { p.as_bool() ?? false } else { false }
+            let items: Vec<Item> = []
+            if r.get_view("items") is .Some(list) { read_items(list, mut items) } else { read_items(r, mut items) }
+            out.push(.Items { wait, items: move items, partial })
+        }
+        .Hover => {
+            let text = if r.get_view("contents") is .Some(c) { plain(prose(c)) } else { "" }
+            out.push(.Tip { wait, text: move text })
+        }
+        .Signature => out.push(.Tip { wait, text: signature(r) })
+        .Definition | .References => {
+            let spots: Vec<Spot> = []
+            if r.is_array() { for i in 0..r.len() { if r.at_view(i) is .Some(one) { read_spot(one, mut spots) } } } else { read_spot(r, mut spots) }
+            out.push(.Spots { wait, spots: move spots })
+        }
+        .Symbols => {
+            let spots: Vec<Spot> = []
+            read_symbols(r, wait.path, 0, mut spots)
+            out.push(.Spots { wait, spots: move spots })
+        }
+        .Format => {
+            let edits = read_edits(r)
+            let path = wait.path.clone()
+            out.push(.Edits { wait, files: [FileEdits { path, edits: move edits }] })
+        }
+        .Rename => out.push(.Edits { wait, files: read_changes(r) })
+    }
+}
+
+fn Server.answer(mut s: Server, id: str, method: str, v: std.json.Value) {
+    let result = "null"
+    if method == "workspace/configuration" {
+        let n: u64 = 0
+        if v.get_view("params") is .Some(p) { if p.get_view("items") is .Some(items) { n = items.len() } }
+        result = "["
+        for i in 0..n { result.push(if i == 0 { "null" } else { ",null" }) }
+        result.push("]")
+    }
+    if method == "workspace/applyEdit" { result = "{\"applied\":false}" }
+    s.post("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+fn on(caps: std.json.Value, key: str) -> bool {
+    let .Some(x) = caps.get_view(key) else { return false }
+    x.as_bool() ?? x.is_object()
+}
+
+fn Server.began(mut s: Server, r: std.json.Value) {
+    s.phase = .Ready
+    s.notify("initialized", "{}")
+    let .Some(caps) = r.get_view("capabilities") else { return }
+    s.utf8 = word(caps, "positionEncoding") == "utf-8"
+    let named: [(str, Ask); 8] = [
+        ("completionProvider", .Complete), ("hoverProvider", .Hover), ("signatureHelpProvider", .Signature), ("definitionProvider", .Definition)
+        ("referencesProvider", .References), ("documentSymbolProvider", .Symbols), ("renameProvider", .Rename), ("documentFormattingProvider", .Format)
+    ]
+    for i in 0..8 { if on(caps, named[i].0) { s.can.push(named[i].1) } }
+    let .Some(c) = caps.get_view("completionProvider") else { return }
+    let .Some(list) = c.get_view("triggerCharacters") else { return }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(t) {
+            let ch = t.as_str() ?? ""
+            if ch.len() == 1 { s.triggers.push(ch.byte(0)) }
+        }
+    }
+}
+
+fn read_range(v: std.json.Value, key: str) -> Option<Range> {
+    let .Some(r) = v.get_view(key) else { return .None }
+    let .Some(a) = r.get_view("start") else { return .None }
+    let .Some(b) = r.get_view("end") else { return .None }
+    .Some(Range { line: count(a, "line"), col: count(a, "character"), end_line: count(b, "line"), end_col: count(b, "character") })
+}
+
+fn problems(p: std.json.Value, mut out: Vec<News>) {
+    let list: Vec<Problem> = []
+    if p.get_view("diagnostics") is .Some(all) {
+        for i in 0..std.num.min(all.len(), 5_000) {
+            let .Some(d) = all.at_view(i) else { continue }
+            let .Some(at) = read_range(d, "range") else { continue }
+            let level = count(d, "severity")
+            list.push(Problem { at, level: if level == 0 { 1 } else { level }, text: word(d, "message") })
+        }
+    }
+    let version: Option<u64> = if p.get_view("version") is .Some(n) { n.as_u64() } else { .None }
+    out.push(.Problems { path: path_of(word(p, "uri")), version, list: move list })
+}
+
+fn read_items(list: std.json.Value, mut out: Vec<Item>) {
+    for i in 0..list.len() {
+        let .Some(v) = list.at_view(i) else { continue }
+        let label = word(v, "label").trim()
+        let filter = word(v, "filterText")
+        let order = word(v, "sortText")
+        let text = word(v, "insertText")
+        let at: Option<Range> = .None
+        if v.get_view("textEdit") is .Some(e) {
+            text = word(e, "newText")
+            at = read_range(e, if e.get_view("range").is_some() { "range" } else { "insert" })
+        }
+        let more = if v.get_view("additionalTextEdits") is .Some(m) { read_edits(m) } else { [] }
+        out.push(Item {
+            filter: if filter.is_empty() { label.clone() } else { filter }, order: if order.is_empty() { label.clone() } else { order }
+            text: if text.is_empty() { label.clone() } else { text }, detail: word(v, "detail"), at, more: move more, label
+        })
+    }
+    out.sort_by { a, b => a.order.cmp(b.order) }
+}
+
+fn read_edits(list: std.json.Value) -> Vec<Edit> {
+    let out: Vec<Edit> = []
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { continue }
+        if read_range(e, "range") is .Some(at) { out.push(Edit { at, text: word(e, "newText") }) }
+    }
+    out
+}
+
+fn read_changes(r: std.json.Value) -> Vec<FileEdits> {
+    let out: Vec<FileEdits> = []
+    if r.get_view("documentChanges") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(one) = list.at_view(i) else { continue }
+            let .Some(doc) = one.get_view("textDocument") else { continue }
+            let .Some(edits) = one.get_view("edits") else { continue }
+            out.push(FileEdits { path: path_of(word(doc, "uri")), edits: read_edits(edits) })
+        }
+        return out
+    }
+    if r.get_view("changes") is .Some(all) {
+        if all is .Object { keys, values } {
+            for i in 0..keys.len() { out.push(FileEdits { path: path_of(keys.get(i)), edits: read_edits(values.get(i)) }) }
+        }
+    }
+    out
+}
+
+fn read_spot(v: std.json.Value, mut out: Vec<Spot>) {
+    let target = word(v, "targetUri")
+    if !target.is_empty() {
+        if read_range(v, "targetSelectionRange") is .Some(at) { out.push(Spot { path: path_of(target), at, name: "" }) }
+        return
+    }
+    if read_range(v, "range") is .Some(at) { out.push(Spot { path: path_of(word(v, "uri")), at, name: "" }) }
+}
+
+fn read_symbols(list: std.json.Value, path: str, depth: u64, mut out: Vec<Spot>) {
+    if !list.is_array() || depth > 20 { return }
+    for i in 0..list.len() {
+        let .Some(v) = list.at_view(i) else { continue }
+        let at = read_range(v, "selectionRange")
+        if v.get_view("location") is .Some(l) { at = read_range(l, "range") }
+        let name = ""
+        for _ in 0..depth { name.push("  ") }
+        name.push(word(v, "name"))
+        if at is .Some(r) { out.push(Spot { path: path.clone(), at: r, name }) }
+        if v.get_view("children") is .Some(kids) { read_symbols(kids, path, depth + 1, mut out) }
+    }
+}
+
+fn prose(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    if !v.is_array() { return word(v, "value") }
+    let out = ""
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(one) {
+            if i > 0 { out.push("\n\n") }
+            out.push(if one.as_str() is .Some(s) { s } else { word(one, "value") })
+        }
+    }
+    out
+}
+
+pub fn plain(text: str) -> str {
+    let out = ""
+    let blank = true
+    for raw in text.split("\n") {
+        let line = raw.replace("\r", "")
+        let bare = line.trim()
+        if bare.starts_with("```") { continue }
+        if bare.is_empty() || bare == "---" || bare == "***" {
+            if !blank { out.push("\n") }
+            blank = true
+            continue
+        }
+        if blank && !out.is_empty() { out.push("\n") }
+        if !blank { out.push("\n") }
+        blank = false
+        out.push(line)
+    }
+    out.trim()
+}
+
+fn signature(r: std.json.Value) -> str {
+    let .Some(list) = r.get_view("signatures") else { return "" }
+    let .Some(one) = list.at_view(count(r, "activeSignature")) else { return "" }
+    word(one, "label")
+}

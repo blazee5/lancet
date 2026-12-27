@@ -1,0 +1,156 @@
+namespace lancet.serve
+
+pub struct Kind { pub name: str, pub command: Vec<str>, pub marks: Vec<str> }
+
+pub linear struct Links { priv kids: Vec<std.sys.IoChild>, priv ids: Vec<u64> }
+
+pub fn Links.new() -> Links { Links { kids: Vec.new_linear(), ids: [] } }
+
+pub fn Links.close(move l: Links) needs { std.sys.Process } {
+    let Links { kids, ids: _ } = move l
+    Vec.drain_with(move kids) { move kid => std.sys.IoChild.abort(move kid) }
+}
+
+fn Links.drop(mut l: Links, k: u64) needs { std.sys.Process } {
+    if l.kids.try_remove(k) is .Some(kid) { std.sys.IoChild.abort(move kid) }
+    let _ = l.ids.try_remove(k)
+}
+
+fn kind(name: str, args: Vec<str>, marks: Vec<str>) -> Kind {
+    let command: Vec<str> = [name.clone()]
+    for s in args { command.push(s.clone()) }
+    Kind { name: name.clone(), command: move command, marks: marks.clone() }
+}
+
+pub fn kinds_of(path: str) -> Vec<Kind> {
+    match lancet.app.lang_id(path) {
+        "blood" => [kind("blood", ["lsp"], ["workspace.blood", "package.blood"])]
+        "go" => [kind("gopls", [], ["go.work", "go.mod"])]
+        "rust" => [kind("rust-analyzer", [], ["Cargo.toml"])]
+        "c" | "cpp" | "objective-c" | "objective-cpp" => [kind("clangd", [], ["compile_commands.json", ".clangd"])]
+        "swift" => [kind("sourcekit-lsp", [], ["Package.swift"])]
+        "typescript" | "typescriptreact" | "javascript" | "javascriptreact" => [kind("typescript-language-server", ["--stdio"], ["tsconfig.json", "package.json"])]
+        "python" => [
+            kind("basedpyright-langserver", ["--stdio"], ["pyproject.toml", "setup.py"])
+            kind("pyright-langserver", ["--stdio"], ["pyproject.toml", "setup.py"])
+            kind("pylsp", [], ["pyproject.toml", "setup.py"])
+        ]
+        "zig" => [kind("zls", [], ["build.zig"])]
+        "lua" => [kind("lua-language-server", [], [".luarc.json"])]
+        _ => []
+    }
+}
+
+fn has(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+pub fn search_path(path: str, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let more = "$home/.blood/bin:$home/go/bin:$home/.cargo/bin:$home/.local/bin:/opt/homebrew/bin:/usr/local/bin:/opt/homebrew/opt/rustup/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    for dir in "$path:$more".split(":") { if !dir.is_empty() && !out.contains(dir) { out.push(dir.clone()) } }
+    out
+}
+
+fn locate(name: str, dirs: Vec<str>) -> str needs { std.sys.Fs } {
+    for d in dirs {
+        let full = std.path.join(d, name)
+        if has(full) { return full }
+    }
+    ""
+}
+
+pub fn root_for(path: str, marks: Vec<str>, folder: str) -> str needs { std.sys.Fs } {
+    let inside = !folder.is_empty() && path.starts_with("$folder/")
+    let first = std.path.parent(path) ?? "/"
+    let dir = first.clone()
+    for _ in 0..40 {
+        for m in marks { if has(std.path.join(dir, m)) { return dir } }
+        if dir == "/" || inside && dir == folder { break }
+        dir = std.path.parent(dir) ?? "/"
+    }
+    if inside { folder.clone() } else { first }
+}
+
+pub fn attach(mut a: lancet.app.App, mut l: Links) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    for i in 0..a.tabs.len() {
+        if a.tabs[i].asked || a.tabs[i].path.is_empty() { continue }
+        a.tabs[i].asked = true
+        a.tabs[i].server = .None
+        if a.tabs[i].doc.buf.len() > lancet.app.MOST_CODE { continue }
+        a.tabs[i].server = find(mut a, mut l, a.tabs[i].path.clone())
+    }
+}
+
+fn find(mut a: lancet.app.App, mut l: Links, path: str) -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let kinds = kinds_of(path)
+    if kinds.is_empty() { return .None }
+    let dirs = search_path(std.os.env("PATH") ?? "", std.os.env("HOME") ?? "")
+    for k in kinds {
+        let root = root_for(path, k.marks, a.root)
+        if a.servers.view_of().find_index({ s => s.name == k.name && s.root == root }) is .Some(n) { return .Some(n) }
+        let program = locate(k.name, dirs)
+        if program.is_empty() { continue }
+        let cmd = std.sys.command("/usr/bin/env")
+        cmd.args = ["PATH=${std.text.join(dirs, ":")}", program]
+        for arg in k.command[1..k.command.len()] { cmd.args.push(arg.clone()) }
+        cmd.cwd = root.clone()
+        let kid = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) catch {
+            std.sys.IoError { .. } => {
+                a.note = "Can't start ${k.name}"
+                continue
+            }
+        }
+        l.kids.push_linear(move kid)
+        l.ids.push(a.servers.len())
+        a.servers.push(lancet.lsp.Server.start(k.name, k.command, root, std.sys.Process.pid()))
+        return .Some(a.servers.len() - 1)
+    }
+    .None
+}
+
+pub fn restart(mut a: lancet.app.App, mut l: Links) needs { std.sys.Process } {
+    while !l.ids.is_empty() { l.drop(0) }
+    a.servers.clear()
+    for i in 0..a.tabs.len() {
+        a.tabs[i].asked = false
+        a.tabs[i].server = .None
+        a.tabs[i].flags.clear()
+    }
+    a.note = "Language servers restarted"
+}
+
+pub fn pump(mut a: lancet.app.App, files: lancet.app.Files, mut l: Links) needs { std.sys.Process } {
+    let k: u64 = 0
+    while k < l.ids.len() {
+        let s = l.ids[k]
+        let alive = !(a.servers[s].phase is .Gone) && send(mut a.servers[s], mut l, k)
+        let got = std.bytes.Bytes.new()
+        let turns: u64 = 0
+        while alive && turns < 256 {
+            turns += 1
+            let n = l.kids[k].read_stdout_within(mut got, 0) catch {
+                std.sys.IoError { kind, .. } => {
+                    alive = kind is .TimedOut | .WouldBlock
+                    break
+                }
+            }
+            if n == 0 { alive = false }
+        }
+        if got.len() > 0 {
+            let news = a.servers[s].take(got.view_of())
+            a.hear(files, s, move news)
+            if alive { alive = send(mut a.servers[s], mut l, k) }
+        }
+        if alive { k += 1; continue }
+        a.servers[s].stop()
+        a.note = "${a.servers[s].name} stopped. Run “Language Servers: Restart” to try again."
+        l.drop(k)
+    }
+}
+
+fn send(mut s: lancet.lsp.Server, mut l: Links, k: u64) -> bool {
+    while !s.out.is_empty() {
+        let n = l.kids[k].write_some(s.out) catch { std.sys.IoError { kind, .. } => return kind is .WouldBlock }
+        s.out.consume(n)
+    }
+    true
+}
