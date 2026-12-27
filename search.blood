@@ -3,7 +3,10 @@ namespace lancet.search
 @derive(Copy, Eq)
 pub struct Hit { pub from: u64, pub to: u64 }
 
-pub struct Query { pub needle: Vec<u8>, pub fold: bool, pub word: bool, priv rare: u64, priv a: u8, priv b: u8 }
+pub struct Query { pub needle: Vec<u8>, pub fold: bool, pub word: bool, priv rare: u64, priv a: u8, priv b: u8, priv pattern: Option<regex.Matcher> = .None }
+
+const SLICE: u64 = 1_048_576
+const LONGEST: u64 = 4_194_304
 
 const COMMON: str = " etaoinshrdlucmfwypvbgkqjxz"
 
@@ -25,6 +28,67 @@ pub fn Query.new(needle: [u8], fold: bool, word: bool) -> Query {
     let lower = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
     let b = if fold && lower >= 'a' && lower <= 'z' { lower - 32 } else { a }
     Query { needle: needle.to_vec(), fold, word, rare, a: if fold { lower } else { a }, b }
+}
+
+pub fn Query.pattern(needle: str, fold: bool, word: bool) -> Query fails { regex.Refused } {
+    let flags = if fold { "(?mi)" } else { "(?m)" }
+    let m = regex.Matcher.compile("$flags$needle", regex.CompileOptions { word })?
+    Query { needle: std.bytes.of_str(needle), fold, word, rare: 0, a: 0, b: 0, pattern: .Some(m) }
+}
+
+pub fn Query.is_pattern(q: Query) -> bool { q.pattern.is_some() }
+
+fn scan_pattern(m: regex.Matcher, buf: lancet.text.Buffer, orig: [u8], from: u64, to: u64, most: u64, mut out: Vec<Hit>) {
+    let scratch = m.scratch()
+    let floor = from
+    if !out.is_empty() { floor = std.num.max(floor, out[out.len() - 1].to) }
+    let at = buf.line_start(orig, buf.line_of(orig, from))
+    let text: Vec<u8> = []
+    while at < to && out.len() < most {
+        let end = std.num.min(at + SLICE, buf.len())
+        if end < buf.len() { end = std.num.min(buf.line_start(orig, buf.line_of(orig, end) + 1), at + LONGEST) }
+        text.clear()
+        buf.read(orig, at, end, mut text)
+        let i: u64 = 0
+        while i <= text.len() && out.len() < most {
+            let .Some(s) = m.find_bytes_at_scratch(text, i, mut scratch) else { break }
+            i = if s.hi > s.lo { s.hi } else { s.hi + 1 }
+            if at + s.lo >= to { break }
+            if s.hi > s.lo && at + s.lo >= floor {
+                out.push(Hit { from: at + s.lo, to: at + s.hi })
+                floor = at + s.hi
+            }
+        }
+        at = end
+    }
+}
+
+pub fn Query.fill(q: Query, buf: lancet.text.Buffer, orig: [u8], h: Hit, with: str) -> str {
+    let .Some(m) = q.pattern else { return with.clone() }
+    if !with.contains("$") { return with.clone() }
+    let start = buf.line_start(orig, buf.line_of(orig, h.from))
+    let end = std.num.max(buf.line_end(orig, buf.line_of(orig, h.to)), h.to)
+    let bytes: Vec<u8> = []
+    buf.read(orig, start, end, mut bytes)
+    let line = std.text.from_utf8(bytes) ?? ""
+    let .Some(c) = m.captures_at(line, h.from - start) else { return with.clone() }
+    let out: Vec<u8> = []
+    let raw: [u8] = with
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '$' && i + 1 < raw.len() {
+            let d = raw[i + 1]
+            if d == '$' { out.push('$'); i += 2; continue }
+            if d >= '0' && d <= '9' {
+                if c.get((d - '0').to_u64()) is .Some(s) { out.push_bytes(line[s.lo..s.hi]) }
+                i += 2
+                continue
+            }
+        }
+        out.push(raw[i])
+        i += 1
+    }
+    std.text.from_utf8(out) ?? ""
 }
 
 fn lower(c: u32) -> u32 {
@@ -95,6 +159,7 @@ fn Query.keep(q: Query, buf: lancet.text.Buffer, orig: [u8], from: u64) -> bool 
 pub fn Query.scan(q: Query, buf: lancet.text.Buffer, orig: [u8], from: u64, to: u64, most: u64, mut out: Vec<Hit>) {
     let n = q.needle.len()
     if n == 0 { return }
+    if q.pattern is .Some(m) { scan_pattern(m, buf, orig, from, to, most, mut out); return }
     let floor = from
     if !out.is_empty() { floor = std.num.max(floor, out[out.len() - 1].to) }
     let carry: Vec<u8> = []

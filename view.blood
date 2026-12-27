@@ -311,12 +311,13 @@ fn find(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
             .With => field(a, mut v, at, a.find.with, "Replace", a.focus is .Replace)
             .Fold => chip(a, mut v, at, "Aa", !a.find.fold)
             .Word => chip(a, mut v, at, "W", a.find.word)
+            .Regex => chip(a, mut v, at, ".*", a.find.regex)
             .Prev => chip(a, mut v, at, "↑", false)
             .Next => {
                 chip(a, mut v, at, "↓", false)
                 let n = a.find.hits.len() + a.find.head.len()
                 let more = if a.find.phase is .Done && n < 1_000_000 { "" } else { "+" }
-                let s = if a.find.field.buf.len() == 0 { "" } else if n == 0 { "No results" } else if a.hit_index() is .Some(k) { "${k + 1} of $n$more" } else { "$n$more" }
+                let s = if a.find.field.buf.len() == 0 { "" } else if a.find.bad { "Bad pattern" } else if n == 0 { "No results" } else if a.hit_index() is .Some(k) { "${k + 1} of $n$more" } else { "$n$more" }
                 put(mut v, s, at.x + 36.0, at.y, at.h, a.theme.dim, label(ui.FACE_REGULAR))
             }
             .One => chip(a, mut v, at, "Replace", false)
@@ -414,15 +415,27 @@ fn popup(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
     let row = lancet.app.ROW_H
     rect(mut v, 0.0, 0.0, a.w, a.h, ui.Color.from_rgb(0x000000, 0.25), 0.0)
     let _ = v.paint_rect(ui.PaintRect { at: f, fill: a.theme.popup, radius: 10.0, border_w: 1.0, border_color: a.theme.border })
-    let hint = match a.palette.mode { .Files => "Go to file", .Commands => "Run a command", .Line => "Line number", .Themes => "Color theme", .Places => "Filter places", .Symbols => "Go to symbol", .Rename => "New name" }
+    let hint = match a.palette.mode { .Files => "Go to file", .Commands => "Run a command", .Line => "Line number", .Themes => "Color theme", .Places => "Filter places", .Symbols => "Go to symbol", .Rename => "New name", .Search => "Search in files, or /pattern/" }
     field(a, mut v, ui.Rect { x: f.x + 8.0, y: f.y + 8.0, w: f.w - 16.0, h: 30.0 }, a.palette.field, hint, true)
-    let first = a.palette.pick.saturating_sub(lancet.app.POPUP_ROWS - 1)
+    if a.palette.mode is .Search && a.hunt.query.is_some() || a.hunt.bad {
+        let n = a.palette.items.len()
+        let s = if a.hunt.bad { "Bad pattern" } else if a.hunt.on { "$n…" } else if n >= lancet.app.MOST_FOUND { "first $n" } else { "$n" }
+        put(mut v, s, f.x + f.w - 20.0 - v.measure_text(s, label(ui.FACE_REGULAR)), f.y + 8.0, 30.0, a.theme.dim, label(ui.FACE_REGULAR))
+    }
+    let first = a.palette.pick.saturating_sub(a.popup_rows() - 1)
     let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
-    for i in first..std.num.min(first + lancet.app.POPUP_ROWS, a.palette.shown.len()) {
+    for i in first..std.num.min(first + a.popup_rows(), a.palette.shown.len()) {
         let y = f.y + 44.0 + (i - first).to_f32() * row
         let k = a.palette.shown[i]
         if i == a.palette.pick { rect(mut v, f.x + 6.0, y, f.w - 12.0, row, a.theme.row_on, 5.0) }
-        put(mut v, fit(mut v, a.palette.items[k], font, f.w - 130.0), f.x + 16.0, y, row, a.theme.fg, font)
+        let item = a.palette.items[k]
+        let cut = if a.palette.mode is .Places | .Search { item.find("  ") ?? 0 } else { 0 }
+        let place = item[0..cut].clone()
+        let head = fit(mut v, place, font, f.w * 0.45)
+        let rest = item[cut..item.len()].trim_start()
+        let x = f.x + 16.0 + (if cut > 0 { v.measure_text(head, font) + 14.0 } else { 0.0 })
+        put(mut v, head, f.x + 16.0, y, row, a.theme.dim, font)
+        put(mut v, fit(mut v, rest, font, f.x + f.w - x - (if a.palette.mode is .Commands { 114.0 } else { 18.0 })), x, y, row, a.theme.fg, font)
         if a.palette.mode is .Commands {
             let keys = lancet.keys.label(a.bindings[k].keys)
             let w = v.measure_text(keys, font)

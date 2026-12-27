@@ -7,7 +7,7 @@ pub enum Command {
     Find, Replace, FindNext, FindPrev, Files, Commands, GoToLine, Theme
     Comment, Indent, Outdent, LineUp, LineDown, CopyUp, CopyDown, DeleteLine, LineBelow
     Sidebar, ZoomIn, ZoomOut, ZoomReset
-    Suggest, Hover, Definition, References, Rename, Format, Symbols, NextProblem, PrevProblem, Back, RestartServers
+    Suggest, Hover, Definition, References, Rename, Format, Symbols, Search, Regex, NextProblem, PrevProblem, Back, RestartServers
 }
 
 pub struct Binding { pub id: str, pub title: str, pub keys: str, pub run: Command, pub key: ui.KeyIn, pub mods: ui.Mods }
@@ -94,7 +94,9 @@ pub fn defaults() -> Vec<Binding> {
     put(mut b, "editor.action.startFindReplaceAction", "Edit: Replace", "cmd+alt+f", .Replace)
     put(mut b, "editor.action.nextMatchFindAction", "Edit: Find Next", "cmd+g", .FindNext)
     put(mut b, "editor.action.previousMatchFindAction", "Edit: Find Previous", "cmd+shift+g", .FindPrev)
+    put(mut b, "toggleFindRegex", "Edit: Find with Patterns", "cmd+alt+r", .Regex)
     put(mut b, "workbench.action.quickOpen", "Go: Go to File", "cmd+p", .Files)
+    put(mut b, "workbench.action.findInFiles", "Edit: Find in Files", "cmd+shift+f", .Search)
     put(mut b, "workbench.action.showCommands", "View: Command Palette", "cmd+shift+p", .Commands)
     put(mut b, "workbench.action.gotoLine", "Go: Go to Line", "ctrl+g", .GoToLine)
     put(mut b, "workbench.action.selectTheme", "Preferences: Color Theme", "", .Theme)

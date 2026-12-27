@@ -709,9 +709,10 @@ pub fn Doc.paste(mut d: Doc, orig: [u8], text: [u8]) {
     d.commit(orig, p.e, p.carets.clone(), .Other)
 }
 
-pub fn Doc.replace_all(mut d: Doc, orig: [u8], hits: Vec<lancet.search.Hit>, with: [u8]) {
+pub fn Doc.replace_all(mut d: Doc, orig: [u8], q: lancet.search.Query, hits: Vec<lancet.search.Hit>, with: str) {
     let e = lancet.text.Edits {}
-    for h in hits { e.add(h.from, h.to, with) }
+    let fills = q.is_pattern() && with.contains("$")
+    for h in hits { if fills { e.add(h.from, h.to, q.fill(d.buf, orig, h, with)) } else { e.add(h.from, h.to, with) } }
     let at = moved_one(e, d.main().head)
     d.commit(orig, e, [Caret.at(at)], .Other)
 }

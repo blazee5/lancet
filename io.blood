@@ -1,6 +1,8 @@
 namespace lancet.io
 
 const MAP_FROM: u64 = 33_554_432
+const MOST_SEARCHED: u64 = 16_777_216
+const HUNT_NS: u64 = 8_000_000
 
 @derive(Copy, Eq)
 pub enum Pending { Calm, Close(u64), Quit }
@@ -134,6 +136,53 @@ pub fn describe(mut a: lancet.app.App, files: lancet.app.Files) needs { std.sys.
     a.set_items(files, move items)
 }
 
+pub fn hunt(mut a: lancet.app.App, files: lancet.app.Files) needs { std.sys.Fs } {
+    if !a.hunt.on { return }
+    if !a.palette.open || !(a.palette.mode is .Search) { a.hunt = lancet.app.Hunt {}; return }
+    let .Some(q) = a.hunt.query.clone() else { return }
+    if !a.hunt.walked {
+        a.hunt.walked = true
+        a.hunt.names = project_files(a.root)
+        a.hunt.names.sort()
+    }
+    let until = std.perf.now_ns() + HUNT_NS
+    while a.hunt.at < a.hunt.names.len() && a.palette.items.len() < lancet.app.MOST_FOUND {
+        if std.perf.now_ns() > until { return }
+        let path = std.path.join(a.root, a.hunt.names[a.hunt.at])
+        a.hunt.at += 1
+        if a.tabs.view_of().find_index({ t => t.path == path }) is .Some(i) {
+            let buf = a.tabs[i].doc.buf.clone()
+            hunt_in(mut a, q, buf, files.view(i), path)
+            continue
+        }
+        let len = (std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }).len
+        if len == 0 || len > MOST_SEARCHED { continue }
+        let text = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => continue }
+        let head = std.num.min(text.len(), 1024)
+        if std.bytes.find_byte(text, 0, head, 0) < head { continue }
+        hunt_in(mut a, q, lancet.text.Buffer.new(text), text, path)
+    }
+    a.hunt.on = false
+}
+
+fn hunt_in(mut a: lancet.app.App, q: lancet.search.Query, buf: lancet.text.Buffer, orig: [u8], path: str) {
+    let hits: Vec<lancet.search.Hit> = []
+    q.scan(buf, orig, 0, buf.len(), lancet.app.MOST_FOUND, mut hits)
+    let last = std.u64.MAX
+    for h in hits {
+        if a.palette.items.len() >= lancet.app.MOST_FOUND { return }
+        let line = buf.line_of(orig, h.from)
+        if line == last { continue }
+        last = line
+        let start = buf.line_start(orig, line)
+        let from = if h.from - start > 80 { h.from - 40 } else { start }
+        let bytes: Vec<u8> = []
+        buf.read(orig, from, std.num.min(buf.line_end(orig, line), from + 300), mut bytes)
+        let text = std.text.from_utf8_lossy(bytes)
+        a.found(lancet.app.Target { path: path.clone(), line, col: h.from - start, utf8: true }, "${short(a.root, path)}:${line + 1}  ${text.trim()}")
+    }
+}
+
 pub fn short(root: str, path: str) -> str {
     if !root.is_empty() && path.starts_with("$root/") { path[root.len() + 1..path.len()].clone() } else { path.clone() }
 }
@@ -177,10 +226,14 @@ fn add_themes(mut s: Shelf, dir: str) needs { std.sys.Fs } {
 pub fn set_theme(mut a: lancet.app.App, s: Shelf, name: str) needs { std.sys.Fs } {
     let .Some(k) = s.names.view_of().find_index({ n => n == name }) else { return }
     if s.paths[k].is_empty() {
+        a.theme_path = ""
         a.theme = if k == 0 { lancet.theme.default_dark() } else { lancet.theme.default_light() }
         return
     }
-    try { a.theme = lancet.theme.load(s.paths[k], name)? } catch {
+    try {
+        a.theme = lancet.theme.load(s.paths[k], name)?
+        a.theme_path = s.paths[k].clone()
+    } catch {
         std.sys.IoError { .. } => a.note = "Can't read theme $name"
         std.json.Bad { .. } => a.note = "Theme $name is not valid JSON"
     }

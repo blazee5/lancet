@@ -48,3 +48,37 @@ test "search over many small pieces equals search over flat text" (seed: u64) {
         }
     }
 }
+
+test "patterns find the same places however the text is cut into pieces" {
+    let flat = ""
+    for i in 0..400 { flat.push("id=$i name\n") }
+    let d = lancet.doc.Doc.new([])
+    for part in flat.split("7") {
+        d.move_by([], .DocEnd, false)
+        d.paste([], part)
+        d.paste([], "7")
+    }
+    let whole = "${flat}7"
+    let q = Query.pattern("^id=(\\d*)5 n", false, false)?
+    let a: Vec<Hit> = []
+    let b: Vec<Hit> = []
+    q.scan(d.buf, [], 0, d.buf.len(), 10_000, mut a)
+    q.scan(lancet.text.Buffer.new(whole), whole, 0, whole.len(), 10_000, mut b)
+    assert a.len() == 40 && a == b
+    let parts: Vec<Hit> = []
+    let at: u64 = 0
+    while at < whole.len() {
+        q.scan(lancet.text.Buffer.new(whole), whole, at, std.num.min(at + 37, whole.len()), 10_000, mut parts)
+        at += 37
+    }
+    assert parts == b
+    assert q.fill(d.buf, [], a[12], "<$1|$$>") == "<12|$>"
+}
+
+test "patterns that match nothing visible end, and broken ones are refused" {
+    let text = "a\n\nb"
+    let out: Vec<Hit> = []
+    Query.pattern("x*", false, false)?.scan(lancet.text.Buffer.new(text), text, 0, text.len(), 100, mut out)
+    assert out.is_empty()
+    assert (try Query.pattern("(a", false, false)).is_err()
+}

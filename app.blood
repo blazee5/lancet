@@ -51,6 +51,8 @@ pub struct Find {
     pub with: lancet.doc.Doc
     pub fold: bool = true
     pub word: bool = false
+    pub regex: bool = false
+    pub bad: bool = false
     pub query: lancet.search.Query
     pub hits: Vec<lancet.search.Hit> = []
     pub head: Vec<lancet.search.Hit> = []
@@ -64,7 +66,7 @@ pub struct Find {
 pub enum Phase { Tail, Head, Done }
 
 @derive(Copy, Eq)
-pub enum Mode { Files, Commands, Line, Themes, Places, Symbols, Rename }
+pub enum Mode { Files, Commands, Line, Themes, Places, Symbols, Rename, Search }
 
 pub struct Palette {
     pub open: bool = false
@@ -74,6 +76,8 @@ pub struct Palette {
     pub shown: Vec<u64> = []
     pub pick: u64 = 0
 }
+
+pub struct Hunt { pub on: bool = false, pub query: Option<lancet.search.Query> = .None, pub names: Vec<str> = [], pub walked: bool = false, pub at: u64 = 0, pub bad: bool = false }
 
 pub struct Node { pub path: str, pub name: str, pub depth: u64, pub dir: bool, pub open: bool = false }
 
@@ -117,6 +121,8 @@ pub struct App {
     pub incoming_utf8: bool = false
     pub rest_at: u64 = 0
     pub heard: bool = false
+    pub hunt: Hunt = Hunt {}
+    pub theme_path: str = ""
 }
 
 pub enum Msg { Input(ui.InputEvent), Info(ui.WindowInfo), Blink, Close, Poll, Rest }
@@ -135,7 +141,9 @@ pub const BUTTONS_W: f32 = 78.0
 pub const POPUP_W: f32 = 600.0
 pub const POPUP_ROWS: u64 = 12
 pub const BAR_W: f32 = 12.0
+pub const MOST_FOUND: u64 = 2_000
 const SCAN_STEP: u64 = 50_331_648
+const PATTERN_STEP: u64 = 1_048_576
 const MOST_HITS: u64 = 1_000_000
 
 pub fn App.new(theme: lancet.theme.Theme) -> App {
@@ -165,7 +173,8 @@ pub fn App.frame(a: App) -> Frame {
         while n >= 10 { n /= 10; digits += 1 }
     }
     let popup_w = std.num.min(POPUP_W, a.w - 40.0)
-    let rows = std.num.min(a.palette.shown.len(), POPUP_ROWS)
+    let rows = std.num.min(a.palette.shown.len(), a.popup_rows())
+    if a.palette.mode is .Places | .Search { popup_w = std.num.min(POPUP_W * 1.6, a.w - 40.0) }
     Frame {
         side: box(0.0, 0.0, side, a.h - STATUS_H), tabs: box(tabs, 0.0, a.w - tabs, TABS_H), find: box(side, TABS_H, a.w - side, find)
         text: box(side, top, a.w - side, a.h - top - STATUS_H), status: box(0.0, a.h - STATUS_H, a.w, STATUS_H)
@@ -173,6 +182,8 @@ pub fn App.frame(a: App) -> Frame {
         popup: box((a.w - popup_w) / 2.0, 60.0, popup_w, 44.0 + rows.to_f32() * ROW_H + (if rows > 0 { 8.0 } else { 0.0 }))
     }
 }
+
+pub fn App.popup_rows(a: App) -> u64 { if a.palette.mode is .Places | .Search { POPUP_ROWS + 8 } else { POPUP_ROWS } }
 
 pub fn App.rows(a: App) -> u64 { std.num.max((a.frame().text.h / a.line_h()).to_u64(), 1) }
 
@@ -300,6 +311,7 @@ pub fn App.run(mut a: App, files: Files, c: lancet.keys.Command) {
         .Paste => { a.effects.push(.Paste); return }
         .SelectAll => { a.act(files, .SelectAll); return }
         .Files => { a.show_palette(files, .Files); return }
+        .Search => { a.open_search(files); return }
         .Commands => { a.show_palette(files, .Commands); return }
         .Theme => { a.show_palette(files, .Themes); return }
         .Sidebar => {
@@ -334,6 +346,11 @@ pub fn App.run(mut a: App, files: Files, c: lancet.keys.Command) {
         .NextProblem => a.step_flag(files, true)
         .PrevProblem => a.step_flag(files, false)
         .Find | .Replace => a.open_find(files, c is .Replace)
+        .Regex => {
+            if !a.find.open { a.open_find(files, false) }
+            a.find.regex = !a.find.regex
+            a.research(files, true)
+        }
         .FindNext => a.step_hit(files, true)
         .FindPrev => a.step_hit(files, false)
         .SelectLine => { a.tabs[ix].doc.select_lines(orig); a.after(files, false) }
@@ -384,11 +401,18 @@ fn App.open_find(mut a: App, files: Files, replacing: bool) {
 
 fn App.research(mut a: App, files: Files, jump: bool) {
     let needle = std.bytes.of_str(field_text(a.find.field))
+    a.find.bad = false
     a.find.query = lancet.search.Query.new(needle, a.find.fold, a.find.word)
+    if a.find.regex && !needle.is_empty() {
+        a.find.query = lancet.search.Query.pattern(field_text(a.find.field), a.find.fold, a.find.word) catch { regex.Refused { .. } => {
+            a.find.bad = true
+            lancet.search.Query.new([], true, false)
+        } }
+    }
     a.find.hits.clear()
     a.find.head.clear()
     a.find.jump = jump
-    if needle.is_empty() || a.tabs.is_empty() { a.find.phase = .Done; return }
+    if needle.is_empty() || a.find.bad || a.tabs.is_empty() { a.find.phase = .Done; return }
     let orig = files.view(a.active)
     let from = a.tabs[a.active].doc.main().lo()
     a.find.start = a.tabs[a.active].doc.buf.line_start(orig, a.tabs[a.active].doc.buf.line_of(orig, from))
@@ -402,13 +426,14 @@ fn App.scan(mut a: App, files: Files) -> bool {
     let orig = files.view(a.active)
     let len = a.tabs[a.active].doc.buf.len()
     let from = a.find.at
+    let step = if a.find.regex { PATTERN_STEP } else { SCAN_STEP }
     if a.find.phase is .Tail {
-        let to = std.num.min(from + SCAN_STEP, len)
+        let to = std.num.min(from + step, len)
         a.find.query.scan(a.tabs[a.active].doc.buf, orig, from, to, MOST_HITS, mut a.find.hits)
         a.find.at = to
         if to == len || a.find.hits.len() == MOST_HITS { a.find.phase = .Head; a.find.at = 0 }
     } else {
-        let to = std.num.min(from + SCAN_STEP, a.find.start)
+        let to = std.num.min(from + step, a.find.start)
         a.find.query.scan(a.tabs[a.active].doc.buf, orig, from, to, MOST_HITS - a.find.hits.len(), mut a.find.head)
         a.find.at = to
         if to == a.find.start || a.find.head.len() + a.find.hits.len() == MOST_HITS {
@@ -453,8 +478,10 @@ fn App.step_hit(mut a: App, files: Files, forward: bool) {
 }
 
 fn App.replace_hit(mut a: App, files: Files) {
-    if a.hit_index() is .Some(_) {
-        a.tabs[a.active].doc.paste(files.view(a.active), field_text(a.find.with))
+    if a.hit_index() is .Some(k) {
+        let orig = files.view(a.active)
+        let text = a.find.query.fill(a.tabs[a.active].doc.buf, orig, a.find.hits[k], field_text(a.find.with))
+        a.tabs[a.active].doc.paste(orig, text)
         a.after(files, true)
     }
     a.step_hit(files, true)
@@ -463,7 +490,7 @@ fn App.replace_hit(mut a: App, files: Files) {
 fn App.replace_hits(mut a: App, files: Files) {
     if !(a.find.phase is .Done) || a.find.hits.is_empty() { return }
     let n = a.find.hits.len()
-    a.tabs[a.active].doc.replace_all(files.view(a.active), a.find.hits, field_text(a.find.with))
+    a.tabs[a.active].doc.replace_all(files.view(a.active), a.find.query, a.find.hits, field_text(a.find.with))
     a.after(files, true)
     a.note = "Replaced $n"
 }
@@ -515,6 +542,7 @@ fn App.show_palette(mut a: App, files: Files, mode: Mode) {
     a.focus = .Palette
     match mode {
         .Files => a.effects.push(.Walk)
+        .Search => a.hunt = Hunt {}
         .Themes => a.effects.push(.Themes)
         .Commands => for b in a.bindings { a.palette.items.push(b.title.clone()) }
         .Line | .Places | .Symbols | .Rename => ()
@@ -542,6 +570,7 @@ fn App.refilter(mut a: App, files: Files) {
         return
     }
     if a.palette.mode is .Rename { return }
+    if a.palette.mode is .Search { a.start_hunt(q); return }
     if q.is_empty() {
         for i in 0..std.num.min(a.palette.items.len(), 200) { a.palette.shown.push(i) }
         return
@@ -561,7 +590,7 @@ fn App.accept(mut a: App, files: Files) {
         .Files => a.effects.push(.Open { path: std.path.join(a.root, a.palette.items[i]) })
         .Commands => a.run(files, a.bindings[i].run)
         .Themes => a.effects.push(.Theme { name: a.palette.items[i].clone() })
-        .Places | .Symbols => a.leave(files, a.targets[i].clone())
+        .Places | .Symbols | .Search => a.leave(files, a.targets[i].clone())
         .Line | .Rename => ()
     }
 }
@@ -629,7 +658,7 @@ fn App.press(mut a: App, files: Files, x: f32, y: f32, clicks: u64, mods: ui.Mod
     if a.palette.open {
         if !inside(f.popup, x, y) { a.palette.open = false; a.focus = .Text; return }
         if y > f.popup.y + 44.0 {
-            let first = a.palette.pick.saturating_sub(POPUP_ROWS - 1)
+            let first = a.palette.pick.saturating_sub(a.popup_rows() - 1)
             a.palette.pick = first + ((y - f.popup.y - 44.0) / ROW_H).to_u64()
             a.accept(files)
         }
@@ -701,6 +730,7 @@ fn App.press_find(mut a: App, files: Files, x: f32, y: f32) {
             .With => a.focus = .Replace
             .Fold => { a.find.fold = !a.find.fold; a.research(files, true) }
             .Word => { a.find.word = !a.find.word; a.research(files, true) }
+            .Regex => { a.find.regex = !a.find.regex; a.research(files, true) }
             .Prev => a.step_hit(files, false)
             .Next => a.step_hit(files, true)
             .One => a.replace_hit(files)
@@ -712,19 +742,20 @@ fn App.press_find(mut a: App, files: Files, x: f32, y: f32) {
 }
 
 @derive(Copy, Eq)
-pub enum Spot { Query, With, Fold, Word, Prev, Next, One, All, Shut }
+pub enum Spot { Query, With, Fold, Word, Regex, Prev, Next, One, All, Shut }
 
 @derive(Copy)
 pub struct Place { pub what: Spot, pub at: ui.Rect }
 
 pub fn App.find_spots(a: App) -> Vec<Place> {
-    let w = std.num.min(std.num.max(a.w - a.frame_side() - 330.0, 120.0), 460.0)
+    let w = std.num.min(std.num.max(a.w - a.frame_side() - 362.0, 120.0), 460.0)
     let out: Vec<Place> = [
         Place { what: .Query, at: box(10.0, 6.0, w, 26.0) }
         Place { what: .Fold, at: box(w + 18.0, 6.0, 30.0, 26.0) }
         Place { what: .Word, at: box(w + 50.0, 6.0, 30.0, 26.0) }
-        Place { what: .Prev, at: box(w + 86.0, 6.0, 26.0, 26.0) }
-        Place { what: .Next, at: box(w + 114.0, 6.0, 26.0, 26.0) }
+        Place { what: .Regex, at: box(w + 82.0, 6.0, 30.0, 26.0) }
+        Place { what: .Prev, at: box(w + 118.0, 6.0, 26.0, 26.0) }
+        Place { what: .Next, at: box(w + 146.0, 6.0, 26.0, 26.0) }
         Place { what: .Shut, at: box(a.w - a.frame_side() - 34.0, 6.0, 26.0, 26.0) }
     ]
     if a.find.replacing {
@@ -907,4 +938,43 @@ pub fn App.step(mut a: App, files: Files) -> bool {
     let t = a.active
     a.tabs[t].reach(files.view(t), bottom)
     more || a.tabs[t].hl.pending
+}
+
+fn App.open_search(mut a: App, files: Files) {
+    if a.root.is_empty() { a.note = "Open a folder to search in it"; return }
+    let picked: Vec<u8> = []
+    if !a.tabs.is_empty() {
+        let c = a.tabs[a.active].doc.main()
+        if !c.is_empty() && c.hi() - c.lo() < 200 { a.tabs[a.active].doc.buf.read(files.view(a.active), c.lo(), c.hi(), mut picked) }
+    }
+    a.show_palette(files, .Search)
+    if picked.is_empty() || picked.contains('\n') { return }
+    a.palette.field.insert([], picked)
+    a.palette.field.select_all()
+    a.refilter(files)
+}
+
+fn App.start_hunt(mut a: App, q: str) {
+    a.targets.clear()
+    a.palette.items.clear()
+    a.hunt.at = 0
+    a.hunt.bad = false
+    a.hunt.query = .None
+    a.hunt.on = false
+    let plain = q.len() < 3 || !q.starts_with("/") || !q.ends_with("/")
+    if q.is_empty() { return }
+    let fold = q == q.lower()
+    a.hunt.query = if plain { .Some(lancet.search.Query.new(std.bytes.of_str(q), fold, false)) } else {
+        .Some(lancet.search.Query.pattern(q[1..q.len() - 1], fold, false) catch { regex.Refused { .. } => {
+            a.hunt.bad = true
+            return
+        } })
+    }
+    a.hunt.on = true
+}
+
+pub fn App.found(mut a: App, to: Target, text: str) {
+    a.targets.push(to.clone())
+    a.palette.shown.push(a.palette.items.len())
+    a.palette.items.push(text.clone())
 }

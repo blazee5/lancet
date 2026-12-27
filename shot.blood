@@ -60,6 +60,7 @@ pub fn main() -> u8 {
                     _ => ()
                 }
             }
+            while a.hunt.on { lancet.io.hunt(mut a, files) }
             while a.step(files) {}
         }
         let t = std.perf.now_ns()

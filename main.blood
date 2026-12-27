@@ -30,12 +30,17 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         lancet.keys.merge_user(mut a.bindings, std.json.Value.parse_bytes(lancet.theme.strip_json(keys))?)
     } catch { std.sys.IoError { .. } => (), std.json.Bad { .. } => a.note = "keybindings.json is not valid JSON" }
     let began = std.perf.now_ns()
+    let kept = "$home/Library/Application Support/Lancet/session.json"
+    let past = lancet.session.load(kept)
+    let args = std.os.args()
+    lancet.session.dress(mut a, past)
+    if args.is_empty() && shot.is_none() { lancet.session.reopen(mut a, mut files, past) }
     let frames: Vec<u64> = []
     let mark: u64 = 0
     let turns: u64 = 0
     let typed: u64 = 0
     let seen = false
-    for arg in std.os.args() { lancet.io.open(mut a, mut files, std.path.resolve(arg) catch { std.sys.IoError { .. } => arg.clone() }) }
+    for arg in args { lancet.io.open(mut a, mut files, std.path.resolve(arg) catch { std.sys.IoError { .. } => arg.clone() }) }
     let shelf = lancet.io.Shelf {}
     let pending: lancet.io.Pending = .Calm
     let links = lancet.serve.Links.new()
@@ -52,7 +57,8 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             r.wake_now()
         }
         let effects = std.mem.take(mut a.effects)
-        if !effects.is_empty() { r.wake_now() }
+        let ran = !effects.is_empty() || !live
+        if ran { r.wake_now() }
         for e in effects {
             let was = pending
             pending = .Calm
@@ -97,10 +103,18 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
                 .Restart => lancet.serve.restart(mut a, mut links)
             }
         }
+        if ran && shot.is_none() { past = lancet.session.keep(a, files, past, args.is_empty(), kept) catch { std.sys.IoError { path, .. } => {
+            a.note = "Can't write $path"
+            past
+        } } }
         lancet.serve.attach(mut a, mut links)
         if a.has_servers() {
             lancet.serve.pump(mut a, files, mut links)
             if !a.effects.is_empty() || a.wants_draw() { r.wake_now() }
+        }
+        if a.hunt.on {
+            lancet.io.hunt(mut a, files)
+            r.wake_now()
         }
         if a.step(files) { r.wake_now() }
         if shot is .Some(path) {

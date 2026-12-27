@@ -1,0 +1,33 @@
+namespace lancet.session
+
+test "the folder, tabs, cursor, theme and size come back" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        for n in ["a", "b", "c"] { std.sys.write_text("/p/$n", "one\ntwo")? }
+        let a = lancet.app.App.new(lancet.theme.default_light())
+        let files = lancet.app.Files.new()
+        lancet.io.open(mut a, mut files, "/p")
+        for n in ["a", "b", "c"] { lancet.io.open(mut a, mut files, "/p/$n") }
+        a.select_tab(files, 1)
+        a.tabs[1].doc.set_carets([lancet.doc.Caret.at(5)])
+        a.font_pt = 17.0
+        let first = try keep(a, files, Session {}, true, "/s/session.json")
+        files.close()
+        assert first.is_ok()
+        std.sys.Fs.remove("/p/a")?
+        let past = load("/s/session.json")
+        let b = lancet.app.App.new(lancet.theme.default_dark())
+        let more = lancet.app.Files.new()
+        dress(mut b, past)
+        reopen(mut b, mut more, past)
+        assert [t.name.clone() for t in b.tabs] == ["b", "c"]
+        assert b.root == "/p" && b.side_on && b.theme.name == "Lancet Light" && b.font_pt == 17.0
+        assert b.tabs[0].doc.main() == lancet.doc.Caret.at(5)
+        assert b.active == 0
+        let c = try keep(b, more, past, false, "/s/session.json")
+        more.close()
+        assert c?.tabs.len() == 3
+        std.sys.write_text("/s/session.json", "{oops")?
+        assert load("/s/session.json") == Session {}
+    }
+}

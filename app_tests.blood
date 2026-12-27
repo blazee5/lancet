@@ -285,3 +285,56 @@ test "a big file cut short by another program keeps its text in the editor" {
         assert got? == (0, 'z')
     }
 }
+
+fn hunt_all(mut a: App, files: Files) needs { std.sys.Fs } { while a.hunt.on { lancet.io.hunt(mut a, files) } }
+
+test "a pattern replaces with its groups and undoes at once" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.txt", "x1 y22\nx3")?
+        let a = start()
+        let files = Files.new()
+        lancet.io.open(mut a, mut files, "/a.txt")
+        press_key(mut a, files, "cmd+alt+f")
+        a.find.regex = true
+        write_text(mut a, files, "([a-z])(\\d+")
+        assert a.find.bad && a.find.hits.is_empty()
+        write_text(mut a, files, ")")
+        assert a.find.hits.len() == 3
+        press_key(mut a, files, "tab")
+        write_text(mut a, files, "$2$1")
+        press_key(mut a, files, "enter")
+        assert body(a, files) == "1x y22\nx3"
+        press_key(mut a, files, "cmd+enter")
+        assert body(a, files) == "1x 22y\n3x"
+        files.close()
+    }
+}
+
+test "search in the folder shows each line once, sees unsaved text and jumps there" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/src")?
+        std.sys.write_text("/p/src/a.rs", "zero\n  cat cat\n")?
+        std.sys.write_text("/p/b.txt", "Cat\n")?
+        std.sys.Fs.write("/p/c.bin", [0, 'c', 'a', 't'])?
+        let a = start()
+        let files = Files.new()
+        lancet.io.open(mut a, mut files, "/p")
+        lancet.io.open(mut a, mut files, "/p/b.txt")
+        write_text(mut a, files, "new ")
+        press_key(mut a, files, "cmd+shift+f")
+        write_text(mut a, files, "cat")
+        hunt_all(mut a, files)
+        assert a.palette.items == ["b.txt:1  new Cat", "src/a.rs:2  cat cat"]
+        write_text(mut a, files, "x")
+        hunt_all(mut a, files)
+        assert a.palette.items.is_empty()
+        press_key(mut a, files, "cmd+a")
+        write_text(mut a, files, "/^ +c/")
+        hunt_all(mut a, files)
+        assert a.palette.items == ["src/a.rs:2  cat cat"]
+        press_key(mut a, files, "enter")
+        drain(mut a, mut files)
+        assert a.tabs[a.active].path == "/p/src/a.rs" && a.tabs[a.active].doc.main() == lancet.doc.Caret.at(5)
+        files.close()
+    }
+}
