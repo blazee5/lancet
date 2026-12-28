@@ -124,8 +124,16 @@ fn App.press_side(mut a: App, x: f32, y: f32, clicks: u64) {
         if clicks == 1 { a.drag = .Message { from: at } }
         return
     }
-    if inside(d.commit, x, y) { a.commit(); return }
-    if inside(d.push, x, y) { a.push(); return }
+    if inside(d.commit, x, y) {
+        if clicks == 1 && a.repo.busy is .Some(j) { if j is .Commit { .. } { a.repo.halt = true; return } }
+        a.commit()
+        return
+    }
+    if inside(d.push, x, y) {
+        if clicks == 1 && a.repo.busy is .Some(j) { if j is .Push { a.repo.halt = true; return } }
+        a.push()
+        return
+    }
     if inside(d.error, x, y) { a.effects.push(.Report); return }
     if !inside(d.list, x, y) { return }
     let k = ((y - d.list.y + a.desk_scroll) / ROW_H).to_u64()
@@ -150,7 +158,6 @@ fn App.message_at(a: App, x: f32, y: f32) -> u64 {
 }
 
 fn App.act_message(mut a: App, what: Act) {
-    a.repo.halt = false
     match what {
         .Type(s) => a.message.insert([], s)
         .Newline => a.message.insert([], "\n")
@@ -163,7 +170,7 @@ fn App.act_message(mut a: App, what: Act) {
 fn App.stage(mut a: App, staged: bool, move paths: Vec<str>) {
     if !staged {
         for t in a.tabs {
-            if t.doc.is_dirty() && paths.view_of().any({ p => std.path.join(a.repo.home, p) == t.path }) { a.note = "${t.name} has unsaved changes; only the saved text was staged" }
+            if t.doc.is_dirty() && paths.view_of().any({ p => std.path.join(a.repo.home, p) == t.path || p == "." && t.path.starts_with("${a.repo.home}/") }) { a.note = "${t.name} has unsaved changes; only the saved text was staged" }
         }
     }
     a.repo.jobs.push(if staged { .Unstage { paths: move paths } } else { .Stage { paths: move paths } })
@@ -172,8 +179,8 @@ fn App.stage(mut a: App, staged: bool, move paths: Vec<str>) {
 fn App.stage_all(mut a: App, staged: bool) {
     if !a.repo.loaded || a.repo.home.is_empty() { a.show_changes(); return }
     if a.repo.list(staged).is_empty() { a.note = if staged { "Nothing is staged" } else { "No changes to stage" }; return }
-    if a.repo.cut { a.note = "Too many files to do at once here. Use git in the terminal."; return }
-    a.stage(staged, [e.path.clone() for e in a.repo.list(staged)])
+    if !staged && a.repo.changes.view_of().any({ e => e.state is .Clash }) { a.note = "Some files have conflicts. Resolve them, then stage them one by one."; return }
+    a.stage(staged, ["."])
 }
 
 pub fn App.why_no_commit(a: App) -> str {
@@ -184,7 +191,6 @@ pub fn App.why_no_commit(a: App) -> str {
 }
 
 fn App.commit(mut a: App) {
-    if a.repo.busy is .Some(j) { if j is .Commit { .. } { a.repo.halt = true; return } }
     if !a.changes_on || !a.side_on { a.show_changes(); a.focus = .Message; return }
     let why = a.why_no_commit()
     if !why.is_empty() { a.note = why; return }
@@ -193,7 +199,6 @@ fn App.commit(mut a: App) {
 }
 
 fn App.push(mut a: App) {
-    if a.repo.busy is .Some(j) { if j is .Push { a.repo.halt = true; return } }
     if !a.changes_on || !a.side_on { a.show_changes(); return }
     if a.repo.waits({ j => j is .Push }) { return }
     if !a.repo.can_push() {

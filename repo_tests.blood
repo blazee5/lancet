@@ -92,6 +92,11 @@ fn walk(home: str, mut a: lancet.app.App, mut files: lancet.app.Files, mut d: De
     tap(mut a, files, a.side_w - 20.0, row_y(a, 0))
     settle(mut a, mut files, mut d)
     seen.push("all staged ${a.repo.changes.len()} ${a.repo.staged.len()}")
+    a.stage_all(true)
+    settle(mut a, mut files, mut d)
+    seen.push("none staged ${a.repo.changes.len()} ${a.repo.staged.len()}")
+    a.stage_all(false)
+    settle(mut a, mut files, mut d)
     tap(mut a, files, a.side_w - 20.0, row_y(a, 1))
     settle(mut a, mut files, mut d)
     seen.push("one back ${a.repo.changes[0].path}")
@@ -131,6 +136,23 @@ fn walk(home: str, mut a: lancet.app.App, mut files: lancet.app.Files, mut d: De
     a.push()
     settle(mut a, mut files, mut d)
     seen.push("refused ${a.repo.error.starts_with("The remote has commits you don't have yet.")} ${a.repo.waits({ _ => true })}")
+    std.sys.write_text(std.path.join(here, ".git/hooks/pre-commit"), "#!/bin/sh\nsleep 30\n")?
+    let _ = sh(here, "chmod +x .git/hooks/pre-commit && echo four >> a.txt && git add a.txt")?
+    a.repo.stale = true
+    settle(mut a, mut files, mut d)
+    a.message.insert([], "slow")
+    a.commit()
+    let _ = pump(mut a, mut files, mut d)
+    std.sys.Clock.sleep(std.time.millis(300))
+    let stop = a.desk().commit
+    tap(mut a, files, stop.x + 5.0, stop.y + 5.0)
+    settle(mut a, mut files, mut d)
+    seen.push("stopped ${a.note} | ${lancet.app.field_text(a.message)} | ${std.sys.Fs.exists(std.path.join(here, ".git/index.lock"))?} | ${a.repo.error}")
+    let _ = sh(here, "rm .git/hooks/pre-commit && git commit -qam four && git switch -q -c side HEAD~1 && printf 'x\n' > a.txt && git commit -qam x && git merge main")?
+    a.repo.stale = true
+    settle(mut a, mut files, mut d)
+    a.stage_all(false)
+    seen.push("clash ${a.repo.changes.len()} ${a.repo.staged.len()} ${a.repo.waits({ _ => true })}")
 }
 
 test "staging, committing and pushing work on a real repository" {
@@ -148,13 +170,16 @@ test "staging, committing and pushing work on a real repository" {
         assert done.is_ok()
         assert seen[0] == "fresh main false 2 0"
         assert seen[1] == "all staged 0 2"
-        assert seen[2] == "one back [b] c.txt"
-        assert seen[3] == "log # First \"one\"\n\nbody |  | "
-        assert seen[4] == "pushed true origin/main false"
-        assert seen[5] == "diff a.txt (diff) one\ntwo\nTWO\nthree"
-        assert seen[6] == "follows a.txt (staged) 1"
-        assert seen[7] == "hook no way | second"
-        assert seen[8] == "then | 0 1"
-        assert seen[9] == "refused true false"
+        assert seen[2] == "none staged 2 0"
+        assert seen[3] == "one back [b] c.txt"
+        assert seen[4] == "log # First \"one\"\n\nbody |  | "
+        assert seen[5] == "pushed true origin/main false"
+        assert seen[6] == "diff a.txt (diff) one\ntwo\nTWO\nthree"
+        assert seen[7] == "follows a.txt (staged) 1"
+        assert seen[8] == "hook no way | second"
+        assert seen[9] == "then | 0 1"
+        assert seen[10] == "refused true false"
+        assert seen[11] == "stopped Stopped | slow | false | "
+        assert seen[12] == "clash 2 0 false"
     }
 }

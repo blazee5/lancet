@@ -34,6 +34,13 @@ pub fn open(mut a: lancet.app.App, mut files: lancet.app.Files, path: str) needs
     } catch { std.sys.IoError { path, .. } => a.note = "Can't open $path" }
 }
 
+fn path_of(d: Option<lancet.repo.Diff>) -> str { if d is .Some(x) { x.path.clone() } else { "" } }
+
+fn first_change(d: Option<lancet.repo.Diff>) -> u64 {
+    let .Some(x) = d else { return 0 }
+    x.lines.view_of().find_index({ l => l.side is .Added | .Removed }) ?? 0
+}
+
 pub fn show(mut a: lancet.app.App, mut files: lancet.app.Files, name: str, path: str, diff: Option<lancet.repo.Diff>, move text: Vec<u8>) {
     let kind = diff.is_some()
     let k = a.tabs.view_of().find_index({ t => t.doc.still && t.diff.is_some() == kind }) ?? a.tabs.len()
@@ -45,8 +52,9 @@ pub fn show(mut a: lancet.app.App, mut files: lancet.app.Files, name: str, path:
     let map = std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(move text))
     let doc = lancet.doc.Doc.new(map.view_of())
     doc.still = true
-    let same = k < a.tabs.len() && a.tabs[k].name == name
+    let same = k < a.tabs.len() && path_of(a.tabs[k].diff) == path_of(diff) && a.tabs[k].name == name
     let t = lancet.app.Tab { doc: move doc, length: map.view_of().len(), path: "", name: name.clone(), hl: lancet.highlight.Highlighter.new(path), diff: diff.clone() }
+    if !same { t.doc.set_carets([lancet.doc.Caret.at(t.doc.buf.line_start(map.view_of(), first_change(diff)))]) }
     if k < a.tabs.len() {
         if same {
             t.scroll = std.num.min(a.tabs[k].scroll, (t.doc.buf.lines() - 1).to_f64())

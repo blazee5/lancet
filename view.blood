@@ -183,8 +183,8 @@ fn tint(a: lancet.app.App, orig: [u8], mut v: ui.View<lancet.app.Msg>, r: Row, l
         }
         .Added | .Removed => {
             let color = side_color(a, l.side)
-            rect(mut v, text.x, r.y, text.w, h, color.with_alpha(0.12), 0.0)
-            if l.to > l.from { band(a, orig, mut v, r, r.start + l.from, r.start + l.to, color.with_alpha(0.28)) }
+            rect(mut v, text.x, r.y, text.w, h, ui.Color.mix_srgb(a.theme.bg, color, 0.14), 0.0)
+            if l.to > l.from { band(a, orig, mut v, r, r.start + l.from, r.start + l.to, ui.Color.mix_srgb(a.theme.bg, color, 0.36)) }
         }
     }
 }
@@ -289,15 +289,16 @@ fn gutter(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.app.
             if l.side is .Gap { rect(mut v, f.text.x, r.y, f.gutter - 6.0, h, ui.Color.mix_srgb(a.theme.bg, a.theme.fg, 0.05), 0.0); continue }
             if !(l.side is .Same) {
                 let color = side_color(a, l.side)
-                rect(mut v, f.text.x, r.y, f.gutter - 6.0, h, color.with_alpha(0.12), 0.0)
+                rect(mut v, f.text.x, r.y, f.gutter - 6.0, h, ui.Color.mix_srgb(a.theme.bg, color, 0.14), 0.0)
                 put(mut v, if l.side is .Added { "+" } else { "−" }, f.text.x + f.gutter - 15.0, r.y, lh, color, font)
             }
+            let tone = if l.side is .Same { a.theme.line_no } else { a.theme.dim }
             let old = "${l.old}"
             let new = "${l.new}"
             let right = f.text.x + f.gutter - 20.0
             let half = (f.gutter - 34.0 - a.cell) / 2.0
-            if !(l.side is .Added) { put(mut v, old, right - half - a.cell - old.len().to_f32() * a.cell, r.y, lh, a.theme.line_no, font) }
-            if !(l.side is .Removed) { put(mut v, new, right - new.len().to_f32() * a.cell, r.y, lh, a.theme.line_no, font) }
+            if !(l.side is .Added) { put(mut v, old, right - half - a.cell - old.len().to_f32() * a.cell, r.y, lh, tone, font) }
+            if !(l.side is .Removed) { put(mut v, new, right - new.len().to_f32() * a.cell, r.y, lh, tone, font) }
             continue
         }
         let s = "${r.line + 1}"
@@ -568,7 +569,8 @@ fn status(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.app.
     let right = "$where     $kind     ${if t.doc.crlf { "CRLF" } else { "LF" }}     ${if t.hl.lang == "generic" { lancet.app.lang_id(t.path) } else { t.hl.lang.clone() }}     ${size_text(t.doc.buf.len())}"
     let w = v.measure_text(right, font)
     put(mut v, right, f.w - w - 14.0, f.y, f.h, a.theme.dim, font)
-    let near = !a.root.is_empty() && t.path.starts_with("${a.root}/")
+    let path = if t.diff is .Some(d) { d.path.clone() } else { t.path.clone() }
+    let near = !a.root.is_empty() && path.starts_with("${a.root}/")
     let x = 14.0f32
     if bad > 0 {
         put(mut v, "● $bad", x, f.y, f.h, a.theme.error, font)
@@ -583,7 +585,7 @@ fn status(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.app.
         put(mut v, s, x, f.y, f.h, a.theme.fg, font)
         x += v.measure_text(s, font) + 14.0
     }
-    let left = if !a.note.is_empty() { a.note.clone() } else if near { t.path[a.root.len() + 1..t.path.len()].clone() } else { t.path.clone() }
+    let left = if !a.note.is_empty() { a.note.clone() } else if near { path[a.root.len() + 1..path.len()].clone() } else { path }
     put(mut v, fit(mut v, left, font, f.w - w - 36.0 - x), x, f.y, f.h, if a.note.is_empty() { a.theme.dim } else { a.theme.fg }, font)
 }
 

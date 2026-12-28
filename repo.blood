@@ -5,6 +5,7 @@ const MOST_SHOWN: u64 = 4_194_304
 const CONTEXT: u64 = 3
 const PATIENCE_NS: u64 = 5_000_000_000
 const SETTLE_NS: u64 = 400_000_000
+const GOODBYE_NS: u64 = 1_000_000_000
 
 @derive(Copy, Eq)
 pub enum State { Added, Changed, Deleted, Unknown, Clash }
@@ -29,6 +30,7 @@ pub struct Repo {
     pub busy: Option<Job> = .None
     pub error: str = ""
     pub halt: bool = false
+    pub halted: bool = false
 }
 
 @derive(Eq)
@@ -221,8 +223,18 @@ pub linear struct Desk { priv kids: Vec<std.sys.IoChild>, priv out: std.bytes.By
 pub fn Desk.new() -> Desk { Desk { kids: Vec.new_linear(), out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() } }
 
 pub fn Desk.close(move d: Desk) needs { std.sys.Process } {
+    if !d.kids.is_empty_linear() {
+        ask_to_stop(d.kids[0].pid())
+        let _ = d.kids[0].wait_within(GOODBYE_NS) catch { std.sys.IoError { .. } => .None }
+    }
     let Desk { kids, out: _, err: _ } = move d
     Vec.drain_with(move kids) { move k => std.sys.IoChild.abort(move k) }
+}
+
+fn ask_to_stop(pid: u32) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/kill")
+    cmd.args = ["-TERM", "--", "-$pid"]
+    let _ = try std.sys.Process.run_status(cmd)
 }
 
 fn git(home: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
@@ -261,12 +273,18 @@ pub fn pump(mut a: lancet.app.App, mut files: lancet.app.Files, mut d: Desk) -> 
     if a.repo.busy is .None { return start(mut a, mut files, mut d) }
     if a.repo.halt {
         a.repo.halt = false
-        a.repo.busy = .None
-        a.repo.stale = true
-        a.note = "Stopped"
+        if !a.repo.halted {
+            a.repo.halted = true
+            ask_to_stop(d.kids[0].pid())
+            return false
+        }
         if d.kids.try_remove(0) is .Some(k) { std.sys.IoChild.abort(move k) }
         d.out.clear()
         d.err.clear()
+        a.repo.busy = .None
+        a.repo.stale = true
+        a.repo.halted = false
+        a.note = "Stopped"
         return true
     }
     drain(mut d)
@@ -309,6 +327,9 @@ fn start(mut a: lancet.app.App, mut files: lancet.app.Files, mut d: Desk) -> boo
 
 fn finish(mut a: lancet.app.App, mut files: lancet.app.Files, job: Job, ok: bool, out: [u8], err: [u8]) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !(job is .Status) { a.repo.stale = true }
+    if job is .Commit { .. } { a.effects.push(.CheckDisk) }
+    let halted = std.mem.replace(mut a.repo.halted, false)
+    if !ok && halted { a.note = "Stopped"; return }
     if !ok {
         let text = calm(err)
         let more = calm(out)
@@ -327,9 +348,8 @@ fn finish(mut a: lancet.app.App, mut files: lancet.app.Files, job: Job, ok: bool
             return
         }
         .Stage { .. } | .Unstage { .. } => ()
-        .Commit { .. } => {
-            a.message = lancet.doc.Doc.new([])
-            for t in mut a.tabs { t.tracked = false }
+        .Commit { message } => {
+            if lancet.app.field_text(a.message).trim() == message { a.message = lancet.doc.Doc.new([]) }
             a.note = "Committed ${calm(out).split("\n")[0]}"
         }
         .Push => a.note = "Pushed ${a.repo.branch}"
@@ -339,11 +359,11 @@ fn finish(mut a: lancet.app.App, mut files: lancet.app.Files, job: Job, ok: bool
 
 pub fn later(mut a: lancet.app.App) { if a.side_on { a.repo.due = std.perf.now_ns() + SETTLE_NS } }
 
-fn blob(home: str, spec: str) -> Vec<u8> needs { std.sys.Env, std.sys.Process } {
-    let cmd = git(home, ["cat-file", "blob", spec.clone()])
+fn blob(home: str, spec: str, how: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Process } {
+    let cmd = git(home, ["cat-file", how.clone(), spec.clone()])
     cmd.timeout_ns = PATIENCE_NS
-    let got = std.sys.run_bytes(cmd, MOST_SHOWN + 1) catch { std.sys.IoError { .. } => return [] }
-    got.stdout.clone()
+    let got = std.sys.run_bytes(cmd, MOST_SHOWN + 1) catch { std.sys.IoError { .. } => return .None }
+    if got.truncated || got.status == (std.sys.Exit.Code { code: 0 }) { .Some(got.stdout.clone()) } else { .None }
 }
 
 fn on_disk(path: str) -> Vec<u8> needs { std.sys.Fs } {
@@ -354,21 +374,32 @@ fn on_disk(path: str) -> Vec<u8> needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => [] }
 }
 
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+fn compare(mut d: Diff, old: [u8], new: [u8]) -> Vec<u8> {
+    if std.num.max(old.len(), new.len()) > MOST_SHOWN { return std.bytes.of_str("This file is too large to compare here.") }
+    if std.bytes.find_byte(old, 0, old.len(), '\0') < old.len() || std.bytes.find_byte(new, 0, new.len(), '\0') < new.len() { return std.bytes.of_str("This is not a text file.") }
+    let (text, lines) = patch(old, new)
+    if lines.is_empty() { return std.bytes.of_str("The text is the same. Only the file itself changed, for example its permissions.") }
+    d.lines = lines
+    for l in d.lines { if !(l.side is .Gap) { d.most = std.num.max(d.most, std.num.max(l.old, l.new)) } }
+    text
+}
+
 pub fn show(mut a: lancet.app.App, mut files: lancet.app.Files, path: str, staged: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let .Some(k) = a.repo.list(staged).find_index({ e => e.path == path }) else { return }
     let state = a.repo.list(staged)[k].state
     let full = std.path.join(a.repo.home, path)
-    let old: Vec<u8> = if state is .Unknown || staged && state is .Added { [] } else { blob(a.repo.home, if staged { "HEAD:$path" } else if state is .Clash { ":2:$path" } else { ":$path" }) }
-    let new: Vec<u8> = if state is .Deleted { [] } else if staged { blob(a.repo.home, ":$path") } else { on_disk(full) }
+    let how = if staged { "blob" } else { "--filters" }
+    let old: Option<Vec<u8>> = if state is .Unknown || staged && state is .Added { .Some([]) } else { blob(a.repo.home, if staged { "HEAD:$path" } else if state is .Clash { ":2:$path" } else { ":0:$path" }, how) }
+    let new: Option<Vec<u8>> = if state is .Deleted { .Some([]) } else if staged { blob(a.repo.home, ":0:$path", how) } else { .Some(on_disk(full)) }
     let d = Diff { path: full.clone(), staged, gone: state is .Deleted }
-    let text: Vec<u8> = []
-    if std.num.max(old.len(), new.len()) > MOST_SHOWN { text.push_str("This file is too large to compare here.") } else if std.bytes.find_byte(old, 0, old.len(), '\0') < old.len() || std.bytes.find_byte(new, 0, new.len(), '\0') < new.len() { text.push_str("This is not a text file.") } else {
-        let (made, lines) = patch(old, new)
-        text = made
-        d.lines = lines
-        for l in d.lines { if !(l.side is .Gap) { d.most = std.num.max(d.most, std.num.max(l.old, l.new)) } }
-        if d.lines.is_empty() { text.push_str("The text is the same. Only the file itself changed, for example its permissions.") }
-    }
+    let text = compare(mut d, old ?? [], new ?? [])
+    if old is .None || new is .None { text = std.bytes.of_str("Git could not read this file."); d.lines = []; d.most = 0 }
+    if is_folder(full) { text = std.bytes.of_str("This is a folder with a repository of its own."); d.lines = []; d.most = 0 }
     let name = std.path.file_name(path) ?? path.clone()
     lancet.io.show(mut a, mut files, "$name (${if staged { "staged" } else { "diff" }})", full, .Some(d), text)
 }
