@@ -366,12 +366,12 @@ fn blob(home: str, spec: str, how: str) -> Option<Vec<u8>> needs { std.sys.Env, 
     if got.truncated || got.status == (std.sys.Exit.Code { code: 0 }) { .Some(got.stdout.clone()) } else { .None }
 }
 
-fn on_disk(path: str) -> Vec<u8> needs { std.sys.Fs } {
+fn on_disk(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     try {
         let st = std.sys.Fs.stat(path)?
-        if st.len > MOST_SHOWN { return Vec.filled<u8>(MOST_SHOWN + 1, 0) }
-        std.sys.Fs.read(path)?
-    } catch { std.sys.IoError { .. } => [] }
+        if st.len > MOST_SHOWN { return .Some(Vec.filled<u8>(MOST_SHOWN + 1, 0)) }
+        .Some(std.sys.Fs.read(path)?)
+    } catch { std.sys.IoError { .. } => .None }
 }
 
 fn is_folder(path: str) -> bool needs { std.sys.Fs } {
@@ -395,7 +395,7 @@ pub fn show(mut a: lancet.app.App, mut files: lancet.app.Files, path: str, stage
     let full = std.path.join(a.repo.home, path)
     let how = if staged { "blob" } else { "--filters" }
     let old: Option<Vec<u8>> = if state is .Unknown || staged && state is .Added { .Some([]) } else { blob(a.repo.home, if staged { "HEAD:$path" } else if state is .Clash { ":2:$path" } else { ":0:$path" }, how) }
-    let new: Option<Vec<u8>> = if state is .Deleted { .Some([]) } else if staged { blob(a.repo.home, ":0:$path", how) } else { .Some(on_disk(full)) }
+    let new: Option<Vec<u8>> = if state is .Deleted { .Some([]) } else if staged { blob(a.repo.home, ":0:$path", how) } else { on_disk(full) }
     let d = Diff { path: full.clone(), staged, gone: state is .Deleted }
     let text = compare(mut d, old ?? [], new ?? [])
     if old is .None || new is .None { text = std.bytes.of_str("Git could not read this file."); d.lines = []; d.most = 0 }

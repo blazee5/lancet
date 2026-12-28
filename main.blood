@@ -52,18 +52,20 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     let r = ui.app.Runner.open<u64, lancet.app.Msg>()
     let pt: f32 = 0.0
     let live = true
+    let scanning = false
     while live && r.next(mut a, { s, mut sh => shell(s, term.fd(), mut sh) }, { _, s, mut v => lancet.view.draw(s, files, mut v) }, { mut s, move m, mut c =>
         if m is .Info(_) { c.focus(ui.key("root")) }
         lancet.app.update(mut s, files, move m)
     }) {
         if a.font_pt != pt {
             pt = a.font_pt
+            let was = a.cell
             let _ = r.with_window(WIN) { mut sh => a.cell = sh.measure_text("MMMMMMMMMM", pt, ui.FACE_MONO, "") / 10.0 }
-            r.wake_now()
+            if a.cell != was { show(mut r) } else { r.wake_now() }
         }
         let effects = std.mem.take(mut a.effects)
         let ran = !effects.is_empty() || !live
-        if ran { r.wake_now() }
+        if ran { show(mut r) }
         for e in effects {
             let was = pending
             pending = .Calm
@@ -121,20 +123,26 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         } } }
         if lancet.shell.pump(mut a, mut term) {
             lancet.repo.later(mut a)
-            r.wake_now()
+            show(mut r)
         }
-        if lancet.repo.pump(mut a, mut files, mut desk) { r.wake_now() }
+        let open = a.tabs.len()
+        if lancet.repo.pump(mut a, mut files, mut desk) { show(mut r) }
+        if a.tabs.len() != open { pending = .Calm }
+        let fresh = !a.tabs.is_empty() && !a.tabs[a.active].tracked
         lancet.git.attach(mut a)
+        if fresh && !a.tabs[a.active].branch.is_empty() { r.invalidate(WIN) }
         lancet.serve.attach(mut a, mut links)
         if a.has_servers() {
             lancet.serve.pump(mut a, files, mut links)
-            if !a.effects.is_empty() || a.wants_draw() { r.wake_now() }
+            if !a.effects.is_empty() || a.wants_draw() { show(mut r) }
         }
         if a.hunt.on {
             lancet.io.hunt(mut a, files)
-            r.wake_now()
+            show(mut r)
         }
-        if a.step(files) { r.wake_now() }
+        let more = a.step(files)
+        if more { r.wake_now() } else if scanning { r.invalidate(WIN) }
+        scanning = more
         if shot is .Some(path) {
             if turns == 0 { std.sys.Stdio.eprintln("first turn ${(std.perf.now_ns() - began) / 1000} us") }
             let len = if a.tabs.is_empty() { 0 } else { a.tabs[a.active].doc.buf.len() }
@@ -167,6 +175,11 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     desk.close()
     files.close()
     0
+}
+
+fn show(mut r: ui.app.Runner<u64, lancet.app.Msg>) {
+    r.invalidate(WIN)
+    r.wake_now()
 }
 
 fn pick(mut a: lancet.app.App, mut files: lancet.app.Files, folder: bool) needs { std.sys.Fs, ui.desktop.Host } {

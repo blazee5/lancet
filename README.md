@@ -2,8 +2,8 @@
 
 **A small, sharp code editor written from scratch in [Blood](https://blood-lang.org).**
 
-It opens a 1 GB log in a quarter of a second and holds it in 51 MB of memory.
-No Electron, no web view. One 4.8 MB file.
+It opens a 1 GB log in a quarter of a second and holds it in under 80 MB of memory.
+No Electron, no web view. One 4.9 MB file.
 
 ![Lancet with four cursors in its own source code](docs/lancet.png)
 
@@ -32,9 +32,9 @@ the same rule Lancet is done at 0.18 s; the table has the later moment when its 
 Memory is the footprint macOS reports for the whole process tree, three seconds after the app settles. The numbers come
 from an earlier log of the same size with 8.6 million lines; the generator below writes 8.0 million.
 
-The table was measured on the first version. The current build was compared with it side by side on the same log: it
-opens just as fast (0.18 s) and uses the same memory. That day both used 70 MB, because the footprint also depends on
-the window. A language server is a separate program and adds its own memory: a small Blood file with Blood's server
+The table was measured on the first version. The current build opens the same log just as fast (0.17 s) and uses 71 to
+78 MB. The build before it used 55 MB in the same test: the difference is one more picture of the window, drawn as soon
+as the exact letter width is known instead of at the first key press. A language server is a separate program and adds its own memory: a small Blood file with Blood's server
 running takes 292 MB in total.
 
 Run it yourself:
@@ -55,7 +55,8 @@ swiftc -O compare/launch.swift -o launch
 - **Find and replace** in the whole file, with results while you type. Regular expressions work too, `$1` included.
 - **Search in files** with `⌘⇧F`.
 - **Terminal** in a panel below the text: your own shell, colors, mouse, full-screen programs such as vim.
-- **Git.** The branch in the status bar, and marks next to lines you added, changed or removed.
+- **Git.** A panel beside the text lists what changed. Compare, stage, commit and push without leaving the editor. The
+  branch is in the status bar, and marks show the lines you added, changed or removed.
 - **Word wrap** with `⌥Z`.
 - **Picks up where you left off.** Folder, tabs, theme and font size come back after a restart.
 - **Your VS Code setup.** Reads the themes you have installed and your `keybindings.json`.
@@ -65,6 +66,8 @@ swiftc -O compare/launch.swift -o launch
 ![Searching a 1 GB log](docs/big-file.png)
 
 ![The terminal below the text](docs/terminal.png)
+
+![Changes, a comparison and a commit message](docs/git.png)
 
 ## Shortcuts
 
@@ -80,8 +83,20 @@ swiftc -O compare/launch.swift -o launch
 | Format | `⇧⌥F` |
 | Regular expressions in find | `⌥⌘R` |
 | Terminal | ``⌃` `` |
+| Git changes | `⌃⇧G` |
+| Commit what is staged | `⌘↩` in the message |
+| Open the file from a comparison | `↩` |
 
 Everything else is in `⌘⇧P`, and `keybindings.json` can change it.
+
+## Git
+
+`+` and `−` stage and unstage a file, or all of them from the heading. Commit takes only what is staged. Push sends the
+current branch, and publishes it to `origin` the first time. Both run your hooks in the background; a second click on the
+button stops them. If something fails, git's own words appear in the panel.
+
+Lancet uses the `git` you have installed and the sign-in you already set up for it. It never asks for a password, never
+forces a push and never throws your changes away.
 
 ## Language servers
 
@@ -105,7 +120,7 @@ A server may run code from the project you open, the same as in other editors. O
 
 ## What it doesn't do yet
 
-No staging, commits or blame, one terminal at a time, no debugger, no extensions. macOS on Apple Silicon only.
+No pull, branch switching, history or blame, and files are staged whole. One terminal at a time, no debugger, no extensions. macOS on Apple Silicon only.
 
 ## Build
 
@@ -123,7 +138,7 @@ The file is mapped into memory and never copied. Edits live in a [piece table](t
 either at the original bytes or at the text you typed. Undo swaps slices back. An index with one entry per 8 KB finds
 any line without scanning the file. Only the lines on screen are highlighted and drawn.
 
-About 6,900 lines of Blood, tests included. Run them with `blood test`.
+About 8,100 lines of Blood, tests included. Run them with `blood test`.
 
 ## License
 
