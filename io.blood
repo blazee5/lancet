@@ -34,10 +34,39 @@ pub fn open(mut a: lancet.app.App, mut files: lancet.app.Files, path: str) needs
     } catch { std.sys.IoError { path, .. } => a.note = "Can't open $path" }
 }
 
+pub fn show(mut a: lancet.app.App, mut files: lancet.app.Files, name: str, path: str, diff: Option<lancet.repo.Diff>, move text: Vec<u8>) {
+    let kind = diff.is_some()
+    let k = a.tabs.view_of().find_index({ t => t.doc.still && t.diff.is_some() == kind }) ?? a.tabs.len()
+    if k < a.tabs.len() && a.tabs[k].name == name && std.bytes.eq(files.view(k), text) {
+        a.tabs[k].diff = diff.clone()
+        a.select_tab(files, k)
+        return
+    }
+    let map = std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(move text))
+    let doc = lancet.doc.Doc.new(map.view_of())
+    doc.still = true
+    let same = k < a.tabs.len() && a.tabs[k].name == name
+    let t = lancet.app.Tab { doc: move doc, length: map.view_of().len(), path: "", name: name.clone(), hl: lancet.highlight.Highlighter.new(path), diff: diff.clone() }
+    if k < a.tabs.len() {
+        if same {
+            t.scroll = std.num.min(a.tabs[k].scroll, (t.doc.buf.lines() - 1).to_f64())
+            t.doc.set_carets([lancet.doc.Caret.at(std.num.min(a.tabs[k].doc.main().head, t.doc.buf.len()))])
+        }
+        a.tabs[k] = move t
+        files.swap(k, move map)
+    } else {
+        a.tabs.push(move t)
+        files.push(move map)
+    }
+    a.select_tab(files, k)
+}
+
 pub fn set_root(mut a: lancet.app.App, path: str) needs { std.sys.Fs } {
     a.root = path.clone()
     a.side_on = true
     a.tree_scroll = 0.0
+    a.desk_scroll = 0.0
+    a.repo.stale = true
     list(mut a, path)
 }
 
@@ -68,6 +97,7 @@ pub fn write(mut a: lancet.app.App, files: lancet.app.Files, ix: u64) -> bool ne
         a.tabs[ix].disk_ns = std.sys.Fs.stat(path)?.modified.ns.to_u64()
         a.tabs[ix].stale = false
         a.tabs[ix].tracked = false
+        a.repo.stale = true
         a.note = "Saved ${a.tabs[ix].name}"
         true
     } catch { std.sys.IoError { path, .. } => { a.note = "Can't save $path"; false } }
@@ -97,6 +127,7 @@ pub fn close(mut a: lancet.app.App, mut files: lancet.app.Files, ix: u64) {
 }
 
 pub fn check_disk(mut a: lancet.app.App, mut files: lancet.app.Files) needs { std.sys.Fs } {
+    a.repo.stale = true
     for i in 0..a.tabs.len() {
         a.tabs[i].tracked = false
         if a.tabs[i].path.is_empty() { continue }

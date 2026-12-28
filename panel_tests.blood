@@ -1,0 +1,73 @@
+namespace lancet.app
+
+test "a comparison can be read and copied but not changed, and Enter opens the file there" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.write_text("/r/a.txt", "one\nTWO\nthree")?
+        let a = start()
+        let files = Files.new()
+        let (text, lines) = lancet.repo.patch(std.bytes.of_str("one\ntwo\nthree"), std.bytes.of_str("one\nTWO\nthree"))
+        lancet.io.show(mut a, mut files, "a.txt (diff)", "/r/a.txt", .Some(lancet.repo.Diff { path: "/r/a.txt", staged: false, lines }), text)
+        write_text(mut a, files, "zzz")
+        press_key(mut a, files, "backspace")
+        press_key(mut a, files, "cmd+shift+k")
+        press_key(mut a, files, "cmd+x")
+        press_key(mut a, files, "cmd+s")
+        let body: Vec<u8> = []
+        a.tabs[0].doc.buf.read(files.view(0), 0, a.tabs[0].doc.buf.len(), mut body)
+        let same = std.text.from_utf8(body) ?? ""
+        let saves = a.effects.view_of().any({ e => e is .Save { .. } | .SaveAs { .. } })
+        a.effects.clear()
+        press_key(mut a, files, "cmd+down")
+        press_key(mut a, files, "enter")
+        let to = if a.effects[0] is .Jump { to } { "${to.path}:${to.line}" } else { "" }
+        files.close()
+        assert same == "one\ntwo\nTWO\nthree"
+        assert !saves
+        assert to == "/r/a.txt:2"
+    }
+}
+
+test "the commit message wraps, takes line breaks, and a click lands where it points" {
+    let a = start()
+    let files = Files.new()
+    a.repo.home = "/r"
+    a.repo.loaded = true
+    press_key(mut a, files, "ctrl+shift+g")
+    assert a.focus is .Message && a.side_on && a.changes_on
+    write_text(mut a, files, "Add (a first line that is far too long for one row")
+    press_key(mut a, files, "enter")
+    write_text(mut a, files, "второй")
+    assert field_text(a.message) == "Add (a first line that is far too long for one row\nвторой"
+    let rows = a.note_rows()
+    assert rows.len() > 2 && rows[rows.len() - 1].line == 1
+    let r = a.desk().message
+    for k in 0..rows.len() {
+        let want = rows[k].from + 2
+        a.press(files, r.x + 9.0 + a.note_cell() * (if k + 1 == rows.len() { 1.1 } else { 2.1 }), r.y + 6.0 + (k.to_f32() + 0.5) * NOTE_LINE, 1, ui.Mods {})
+        assert a.message.main().head == want
+    }
+    press_key(mut a, files, "escape")
+    assert a.focus is .Text
+    files.close()
+}
+
+test "commit and push say what is missing instead of running" {
+    let a = start()
+    let files = Files.new()
+    a.repo = lancet.repo.Repo { home: "/r", loaded: true, born: true, branch: "main", ahead: .Some(0) }
+    a.show_changes()
+    a.commit()
+    assert a.note.starts_with("Nothing is staged") && a.repo.jobs.is_empty()
+    a.repo.staged.push(lancet.repo.Entry { path: "a", state: .Added })
+    a.commit()
+    assert a.note == "Write a commit message first" && a.repo.jobs.is_empty()
+    a.push()
+    assert a.note == "Everything is already pushed" && a.repo.jobs.is_empty()
+    a.focus = .Message
+    write_text(mut a, files, "ok")
+    press_key(mut a, files, "cmd+enter")
+    press_key(mut a, files, "cmd+enter")
+    assert a.repo.jobs == [lancet.repo.Job.Commit { message: "ok" }]
+    files.close()
+}

@@ -6,7 +6,7 @@ pub enum Command {
     Undo, Redo, Cut, Copy, Paste, SelectAll, SelectLine, AddNext, AddAll, CaretUp, CaretDown
     Find, Replace, FindNext, FindPrev, Files, Commands, GoToLine, Theme
     Comment, Indent, Outdent, LineUp, LineDown, CopyUp, CopyDown, DeleteLine, LineBelow
-    Sidebar, ZoomIn, ZoomOut, ZoomReset, Wrap, Terminal
+    Sidebar, ZoomIn, ZoomOut, ZoomReset, Wrap, Terminal, Changes, StageAll, UnstageAll, Commit, Push
     Suggest, Hover, Definition, References, Rename, Format, Symbols, Search, Regex, NextProblem, PrevProblem, Back, RestartServers
 }
 
@@ -115,6 +115,11 @@ pub fn defaults() -> Vec<Binding> {
     put(mut b, "workbench.action.zoomReset", "View: Reset Zoom", "cmd+0", .ZoomReset)
     put(mut b, "editor.action.toggleWordWrap", "View: Toggle Word Wrap", "alt+z", .Wrap)
     put(mut b, "workbench.action.terminal.toggleTerminal", "View: Toggle Terminal", "ctrl+`", .Terminal)
+    put(mut b, "workbench.view.scm", "Git: Show Changes", "ctrl+shift+g", .Changes)
+    put(mut b, "git.stageAll", "Git: Stage All Changes", "", .StageAll)
+    put(mut b, "git.unstageAll", "Git: Unstage All Changes", "", .UnstageAll)
+    put(mut b, "git.commitStaged", "Git: Commit Staged", "", .Commit)
+    put(mut b, "git.push", "Git: Push", "", .Push)
     put(mut b, "editor.action.triggerSuggest", "Edit: Suggest", "ctrl+space", .Suggest)
     put(mut b, "editor.action.showHover", "Go: Show Hover", "cmd+shift+i", .Hover)
     put(mut b, "editor.action.revealDefinition", "Go: Go to Definition", "f12", .Definition)

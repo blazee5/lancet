@@ -29,6 +29,7 @@ pub struct Doc {
     pub indent: Indent
     pub tab: u64
     pub wrap: u64 = 0
+    pub still: bool = false
     pub version: u64
     pub low: u64
     priv undos: Vec<Group>
@@ -86,6 +87,7 @@ pub fn Doc.mark_saved(mut d: Doc) {
 fn Doc.top(d: Doc) -> u64 { if d.undos.is_empty() { 0 } else { d.undos[d.undos.len() - 1].id } }
 
 fn Doc.commit(mut d: Doc, orig: [u8], e: lancet.text.Edits, move after: Vec<Caret>, kind: Kind) {
+    if d.still { return }
     if e.cuts.is_empty() {
         d.carets = move after
         d.normalize()

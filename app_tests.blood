@@ -168,11 +168,11 @@ test "folders open and shut in the sidebar" {
         let files = Files.new()
         lancet.io.open(mut a, mut files, "/p")
         assert [n.name.clone() for n in a.tree] == ["src", "a.txt"]
-        send(mut a, files, .Down { button: .Left, clicks: 1 }, 40.0, TABS_H + 5.0, ui.Mods {})
+        send(mut a, files, .Down { button: .Left, clicks: 1 }, 40.0, SIDE_TOP + 5.0, ui.Mods {})
         drain(mut a, mut files)
         assert [n.name.clone() for n in a.tree] == ["src", "deep", "lib.rs", "a.txt"]
         assert [n.depth for n in a.tree] == [0, 1, 1, 0]
-        send(mut a, files, .Down { button: .Left, clicks: 1 }, 40.0, TABS_H + 5.0, ui.Mods {})
+        send(mut a, files, .Down { button: .Left, clicks: 1 }, 40.0, SIDE_TOP + 5.0, ui.Mods {})
         assert [n.name.clone() for n in a.tree] == ["src", "a.txt"]
         files.close()
     }

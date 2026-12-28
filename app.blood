@@ -38,16 +38,17 @@ pub struct Tab {
     pub branch: str = ""
     pub marks: Vec<lancet.git.Mark> = []
     pub compared: u64 = 0
+    pub diff: Option<lancet.repo.Diff> = .None
 }
 
 @derive(Copy, Eq)
-pub enum Focus { Text, Find, Replace, Palette, Terminal }
+pub enum Focus { Text, Find, Replace, Palette, Terminal, Message }
 
 @derive(Copy, Eq)
 pub enum Unit { Char, Word, Line }
 
 @derive(Copy, Eq)
-pub enum Drag { Idle, Select { unit: Unit, base: lancet.doc.Caret }, Bar { grab: f32 }, Side, Term, TermEdge }
+pub enum Drag { Idle, Select { unit: Unit, base: lancet.doc.Caret }, Bar { grab: f32 }, Side, Term, TermEdge, Message { from: u64 } }
 
 pub struct Find {
     pub open: bool = false
@@ -89,7 +90,7 @@ pub struct Node { pub path: str, pub name: str, pub depth: u64, pub dir: bool, p
 pub enum Effect {
     Open { path: str }, PickFile, PickFolder, Close { ix: u64 }, Save { ix: u64 }, SaveAs { ix: u64 }
     Copy { text: str }, Paste, List { path: str }, Walk, Themes, Theme { name: str }, CheckDisk, Quit
-    Jump { to: Target }, Describe, Apply { from: u64 }, Restart, Keep
+    Jump { to: Target }, Describe, Apply { from: u64 }, Restart, Keep, Diff { path: str, staged: bool }, Report
 }
 
 pub struct App {
@@ -129,6 +130,10 @@ pub struct App {
     pub hunt: Hunt = Hunt {}
     pub theme_path: str = ""
     pub term: Term = Term {}
+    pub repo: lancet.repo.Repo = lancet.repo.Repo {}
+    pub message: lancet.doc.Doc
+    pub changes_on: bool = false
+    pub desk_scroll: f32 = 0.0
     pub wrap: bool = false
 }
 
@@ -141,6 +146,7 @@ enum Act {
 
 pub const TABS_H: f32 = 36.0
 pub const STATUS_H: f32 = 24.0
+pub const SIDE_TOP: f32 = 64.0
 pub const ROW_H: f32 = 24.0
 pub const FIND_H: f32 = 38.0
 pub const TAB_W: f32 = 168.0
@@ -158,6 +164,7 @@ pub fn App.new(theme: lancet.theme.Theme) -> App {
         theme: theme.clone(), bindings: lancet.keys.defaults()
         find: Find { field: lancet.doc.Doc.new([]), with: lancet.doc.Doc.new([]), query: lancet.search.Query.new([], true, false) }
         palette: Palette { field: lancet.doc.Doc.new([]) }
+        message: lancet.doc.Doc.new([])
     }
 }
 
@@ -178,7 +185,9 @@ pub fn App.frame(a: App) -> Frame {
     let digits: u64 = 1
     if !a.tabs.is_empty() {
         let n = a.tabs[a.active].doc.buf.lines()
+        if a.tabs[a.active].diff is .Some(d) { if d.most > 0 { n = d.most } }
         while n >= 10 { n /= 10; digits += 1 }
+        if a.tabs[a.active].diff.is_some() { digits = std.num.max(digits, 2) * 2 + 1 }
     }
     let popup_w = std.num.min(POPUP_W, a.w - 40.0)
     let rows = std.num.min(a.palette.shown.len(), a.popup_rows())
@@ -226,8 +235,10 @@ fn App.act(mut a: App, files: Files, what: Act) {
     }
     match a.focus {
         .Terminal => ()
+        .Message => a.act_message(what)
         .Text => {
             if a.tabs.is_empty() { return }
+            if a.tabs[a.active].doc.still && what is .Type(_) | .Paste(_) | .Newline | .Delete(_) { a.note = "This is a comparison. Press Enter to open the file at this line." }
             act(mut a.tabs[a.active].doc, files.view(a.active), what, false)
             a.after(files, !(what is .SelectAll))
             a.suggest(files, what)
@@ -247,6 +258,7 @@ fn App.act(mut a: App, files: Files, what: Act) {
 fn App.take_copy(mut a: App, files: Files, cut: bool) {
     let bytes: Vec<u8> = match a.focus {
         .Terminal => return
+        .Message => if cut { a.message.cut([]) } else { a.message.selected([]) }
         .Text => {
             if a.tabs.is_empty() { return }
             let orig = files.view(a.active)
@@ -330,12 +342,17 @@ pub fn App.run(mut a: App, files: Files, c: lancet.keys.Command) {
         .Theme => { a.show_palette(files, .Themes); return }
         .Sidebar => {
             a.side_on = !a.side_on
-            if a.side_on && a.root.is_empty() { a.effects.push(.PickFolder) }
+            if a.side_on && a.root.is_empty() && !a.changes_on { a.effects.push(.PickFolder) }
             return
         }
         .ZoomIn => { a.font_pt = std.num.min(a.font_pt + 1.0, 40.0); return }
         .ZoomOut => { a.font_pt = std.num.max(a.font_pt - 1.0, 7.0); return }
         .Terminal => { a.toggle_term(); return }
+        .Changes => { a.toggle_changes(); return }
+        .StageAll => { a.stage_all(false); return }
+        .UnstageAll => { a.stage_all(true); return }
+        .Commit => { a.commit(); return }
+        .Push => { a.push(); return }
         .ZoomReset => { a.font_pt = 13.0; return }
         .Wrap => {
             a.wrap = !a.wrap
@@ -351,6 +368,7 @@ pub fn App.run(mut a: App, files: Files, c: lancet.keys.Command) {
     let ix = a.active
     let orig = files.view(ix)
     let n = a.tabs.len()
+    if a.tabs[ix].doc.still && c is .Save | .SaveAs { a.note = "A comparison can't be saved"; return }
     match c {
         .Save => a.effects.push(if a.tabs[ix].path.is_empty() { Effect.SaveAs { ix } } else { Effect.Save { ix } })
         .SaveAs => a.effects.push(.SaveAs { ix })
@@ -634,8 +652,8 @@ pub fn App.fill_tree(mut a: App, path: str, move found: Vec<Node>) {
 }
 
 fn App.click_tree(mut a: App, y: f32) {
-    let k = ((y - TABS_H + a.tree_scroll) / ROW_H).to_u64()
-    if y < TABS_H || k >= a.tree.len() { return }
+    let k = ((y - SIDE_TOP + a.tree_scroll) / ROW_H).to_u64()
+    if y < SIDE_TOP || k >= a.tree.len() { return }
     if !a.tree[k].dir { a.effects.push(.Open { path: a.tree[k].path.clone() }); return }
     if !a.tree[k].open { a.effects.push(.List { path: a.tree[k].path.clone() }); return }
     a.tree[k].open = false
@@ -677,7 +695,7 @@ fn App.press(mut a: App, files: Files, x: f32, y: f32, clicks: u64, mods: ui.Mod
         return
     }
     if inside(f.side, x, y) {
-        if x > f.side.w - 5.0 { a.drag = .Side } else { a.click_tree(y) }
+        if x > f.side.w - 5.0 { a.drag = .Side } else { a.press_side(x, y, clicks) }
         return
     }
     if inside(f.tabs, x, y) {
@@ -796,6 +814,7 @@ fn App.moved(mut a: App, files: Files, x: f32, y: f32) {
     match a.drag {
         .Idle => a.hovered(files)
         .Term => a.term_drag(x, y)
+        .Message { from } => a.message.set_carets([lancet.doc.Caret { anchor: from, head: a.message_at(x, y) }])
         .TermEdge => a.term.h = std.num.clamp(a.h - STATUS_H - y, TERM_MIN, std.num.max(a.h - 200.0, TERM_MIN))
         .Side => a.side_w = std.num.max(std.num.min(x, a.w - 300.0), 140.0)
         .Bar { grab } => a.drag_bar(y, grab)
@@ -822,7 +841,8 @@ fn App.wheel(mut a: App, files: Files, x: f32, y: f32, dx: f32, dy: f32, precise
     if a.scroll_choices(x, y, dy) { return }
     a.hush()
     if inside(f.side, x, y) {
-        let most = std.num.max(a.tree.len().to_f32() * ROW_H - f.side.h + TABS_H + 40.0, 0.0)
+        if a.changes_on { a.scroll_desk(dy * k); return }
+        let most = std.num.max(a.tree.len().to_f32() * ROW_H - f.side.h + SIDE_TOP + 40.0, 0.0)
         a.tree_scroll = std.num.max(std.num.min(a.tree_scroll + dy * k, most), 0.0)
         return
     }
@@ -845,6 +865,7 @@ fn App.key(mut a: App, files: Files, key: ui.KeyIn, mods: ui.Mods) {
     }
     if key is .Escape {
         if a.palette.open { a.palette.open = false; a.focus = .Text; return }
+        if a.focus is .Message { a.focus = .Text; return }
         if a.focus is .Text && !a.tabs.is_empty() && a.tabs[a.active].doc.carets.len() > 1 {
             a.tabs[a.active].doc.set_carets([a.tabs[a.active].doc.main()])
             return
@@ -876,6 +897,8 @@ fn App.key(mut a: App, files: Files, key: ui.KeyIn, mods: ui.Mods) {
             _ => ()
         }
     }
+    if a.focus is .Message && key is .Enter && mods.cmd { a.commit(); return }
+    if a.focus is .Text && key is .Enter && mods == (ui.Mods {}) && a.open_line(files) { return }
     if key is .Tab && mods.ctrl { a.run(files, if mods.shift { .PrevTab } else { .NextTab }); return }
     if mods.cmd && !mods.shift && !mods.opt && key is .Char { ch } {
         if ch >= '1' && ch <= '9' { a.select_tab(files, (ch - '1').to_u64()); return }
@@ -919,6 +942,7 @@ fn App.key(mut a: App, files: Files, key: ui.KeyIn, mods: ui.Mods) {
 
 pub fn update(mut a: App, files: Files, move m: Msg) {
     a.fit_wrap()
+    a.fit_message()
     match move m {
         .Info(i) => {
             if i.focused && !a.focused { a.effects.push(.CheckDisk) }

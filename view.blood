@@ -8,7 +8,7 @@ pub fn draw(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.ap
     v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
         v.stack("text", fill) { mut v => if a.tabs.is_empty() { welcome(a, mut v) } else { text(a, files, mut v) } }
         if !a.tabs.is_empty() { v.stack("gutter", fill) { mut v => gutter(a, files, mut v) } }
-        if a.side_on { v.stack("side", fill) { mut v => side(a, mut v) } }
+        if a.side_on { v.stack("side", fill) { mut v => if a.changes_on { changes(a, mut v) } else { side(a, mut v) } } }
         v.stack("bars", fill) { mut v =>
             tabs(a, mut v)
             find(a, mut v)
@@ -99,6 +99,7 @@ fn text(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.app.Ms
         if t.doc.carets.len() == 1 && main.is_empty() && main.head >= start && main.head <= end && a.focus is .Text {
             rect(mut v, f.text.x + f.gutter - 6.0, r.y, f.text.w, lh * r.segs.len().to_f32(), a.theme.line, 0.0)
         }
+        if t.diff is .Some(d) { if s.line < d.lines.len() { tint(a, orig, mut v, r, d.lines[s.line], f.text) } }
         let blank = true
         let ink: u64 = 0
         lancet.doc.cells(raw[0..std.num.min(raw.len(), 400)], t.doc.tab) { at, _, col, _ =>
@@ -166,6 +167,24 @@ fn text(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.app.Ms
             let (x, y) = r.point(a, orig, main.head)
             rect(mut v, x, y + lh - 2.0, std.text.str_width(a.composing).to_f32() * a.cell, 1.5, a.theme.accent, 0.0)
             put(mut v, a.composing, x, y, lh, a.theme.fg, font)
+        }
+    }
+}
+
+fn side_color(a: lancet.app.App, s: lancet.repo.Side) -> ui.Color { if s is .Removed { a.theme.error } else { a.theme.tones[14] } }
+
+fn tint(a: lancet.app.App, orig: [u8], mut v: ui.View<lancet.app.Msg>, r: Row, l: lancet.repo.Line, text: ui.Rect) {
+    let h = a.line_h() * r.segs.len().to_f32()
+    match l.side {
+        .Same => ()
+        .Gap => {
+            rect(mut v, text.x, r.y, text.w, h, ui.Color.mix_srgb(a.theme.bg, a.theme.fg, 0.05), 0.0)
+            put(mut v, if l.old == 1 { "1 unchanged line" } else { "${l.old} unchanged lines" }, r.x0, r.y, h, a.theme.dim, label(ui.FACE_REGULAR))
+        }
+        .Added | .Removed => {
+            let color = side_color(a, l.side)
+            rect(mut v, text.x, r.y, text.w, h, color.with_alpha(0.12), 0.0)
+            if l.to > l.from { band(a, orig, mut v, r, r.start + l.from, r.start + l.to, color.with_alpha(0.28)) }
         }
     }
 }
@@ -263,6 +282,24 @@ fn gutter(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.app.
     let k: u64 = 0
     let m: u64 = 0
     for r in a.shown(files) {
+        if t.diff is .Some(d) {
+            if r.line >= d.lines.len() { continue }
+            let l = d.lines[r.line]
+            let h = lh * r.segs.len().to_f32()
+            if l.side is .Gap { rect(mut v, f.text.x, r.y, f.gutter - 6.0, h, ui.Color.mix_srgb(a.theme.bg, a.theme.fg, 0.05), 0.0); continue }
+            if !(l.side is .Same) {
+                let color = side_color(a, l.side)
+                rect(mut v, f.text.x, r.y, f.gutter - 6.0, h, color.with_alpha(0.12), 0.0)
+                put(mut v, if l.side is .Added { "+" } else { "−" }, f.text.x + f.gutter - 15.0, r.y, lh, color, font)
+            }
+            let old = "${l.old}"
+            let new = "${l.new}"
+            let right = f.text.x + f.gutter - 20.0
+            let half = (f.gutter - 34.0 - a.cell) / 2.0
+            if !(l.side is .Added) { put(mut v, old, right - half - a.cell - old.len().to_f32() * a.cell, r.y, lh, a.theme.line_no, font) }
+            if !(l.side is .Removed) { put(mut v, new, right - new.len().to_f32() * a.cell, r.y, lh, a.theme.line_no, font) }
+            continue
+        }
         let s = "${r.line + 1}"
         put(mut v, s, f.text.x + f.gutter - 18.0 - s.len().to_f32() * a.cell, r.y, lh, if r.line == on { a.theme.line_no_on } else { a.theme.line_no }, font)
         let start = t.doc.buf.line_start(files.view(a.active), r.line)
@@ -366,8 +403,8 @@ fn side(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
     let open = if a.tabs.is_empty() { "" } else { a.tabs[a.active].path.clone() }
     for i in first..std.num.min(first + (f.h / lancet.app.ROW_H).to_u64() + 2, a.tree.len()) {
         let n = a.tree[i]
-        let y = lancet.app.TABS_H + i.to_f32() * lancet.app.ROW_H - a.tree_scroll
-        if y < lancet.app.TABS_H - lancet.app.ROW_H { continue }
+        let y = lancet.app.SIDE_TOP + i.to_f32() * lancet.app.ROW_H - a.tree_scroll
+        if y < lancet.app.SIDE_TOP - lancet.app.ROW_H { continue }
         let x = 14.0 + n.depth.to_f32() * 14.0
         if n.path == open { rect(mut v, 6.0, y, f.w - 12.0, lancet.app.ROW_H, a.theme.row_on, 5.0) }
         if n.dir { put(mut v, if n.open { "▾" } else { "▸" }, x, y, lancet.app.ROW_H, a.theme.dim, label(ui.FACE_REGULAR)) }
@@ -380,9 +417,124 @@ fn side(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
 fn root_name(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
     if !a.side_on { return }
     let f = a.frame().side
-    rect(mut v, 0.0, 0.0, f.w - 1.0, lancet.app.TABS_H, a.theme.side, 0.0)
+    rect(mut v, 0.0, 0.0, f.w - 1.0, lancet.app.SIDE_TOP - (if a.changes_on { 0.0 } else { 2.0 }), a.theme.side, 0.0)
     let name = std.path.file_name(a.root) ?? a.root.clone()
     put(mut v, fit(mut v, name, label(ui.FACE_SEMIBOLD), f.w - lancet.app.BUTTONS_W - 14.0), lancet.app.BUTTONS_W, 0.0, lancet.app.TABS_H, a.theme.side_fg, label(ui.FACE_SEMIBOLD))
+    let n = a.repo.staged.len() + a.repo.changes.len()
+    let half = (f.w - 1.0) / 2.0
+    let count = if n == 0 { "" } else if a.repo.cut { " $n+" } else { " $n" }
+    segment(a, mut v, ui.Rect { x: 8.0, y: lancet.app.TABS_H, w: half - 10.0, h: 24.0 }, "Files", !a.changes_on)
+    segment(a, mut v, ui.Rect { x: half + 2.0, y: lancet.app.TABS_H, w: half - 10.0, h: 24.0 }, "Changes$count", a.changes_on)
+}
+
+fn segment(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>, at: ui.Rect, s: str, on: bool) {
+    if on { rect(mut v, at.x, at.y, at.w, at.h, a.theme.row_on, 5.0) }
+    let s = fit(mut v, s, label(ui.FACE_MEDIUM), at.w - 6.0)
+    put(mut v, s, at.x + (at.w - v.measure_text(s, label(ui.FACE_MEDIUM))) / 2.0, at.y, at.h, if on { a.theme.tab_fg } else { a.theme.dim }, label(ui.FACE_MEDIUM))
+}
+
+fn button(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>, at: ui.Rect, s: str, on: bool) {
+    let _ = v.paint_rect(ui.PaintRect { at, fill: if on { ui.Color.mix_srgb(a.theme.side, a.theme.accent, 0.3) } else { a.theme.side }, radius: 5.0, border_w: 1.0, border_color: if on { ui.Color.mix_srgb(a.theme.side, a.theme.accent, 0.6) } else { a.theme.border } })
+    let s = fit(mut v, s, label(ui.FACE_MEDIUM), at.w - 8.0)
+    put(mut v, s, at.x + (at.w - v.measure_text(s, label(ui.FACE_MEDIUM))) / 2.0, at.y, at.h, if on { a.theme.tab_fg } else { a.theme.dim }, label(ui.FACE_MEDIUM))
+}
+
+fn message(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>, at: ui.Rect) {
+    let on = a.focus is .Message
+    let _ = v.paint_rect(ui.PaintRect { at, fill: a.theme.field, radius: 5.0, border_w: 1.0, border_color: if on { a.theme.accent } else { a.theme.border } })
+    let font = ui.Font.sized(lancet.app.NOTE_PT, ui.FACE_MONO)
+    let cell = a.note_cell()
+    let x = at.x + 9.0
+    let d = a.message
+    if d.buf.len() == 0 && a.composing.is_empty() { put(mut v, fit(mut v, "Commit message", label(ui.FACE_REGULAR), at.w - 18.0), x, at.y + 6.0, lancet.app.NOTE_LINE, a.theme.dim, label(ui.FACE_REGULAR)) }
+    let rows = a.note_rows()
+    let top = a.note_top(rows)
+    let c = d.main()
+    let head = a.note_row(rows, c.head)
+    for k in top..std.num.min(top + ((at.h - 12.0) / lancet.app.NOTE_LINE).to_u64(), rows.len()) {
+        let r = rows[k]
+        let y = at.y + 6.0 + (k - top).to_f32() * lancet.app.NOTE_LINE
+        let from = d.col_of([], r.from)
+        if on && !c.is_empty() && c.lo() < std.num.max(r.to, r.from + 1) && c.hi() > r.from {
+            let lo = d.col_of([], std.num.max(c.lo(), r.from)) - from
+            let hi = d.col_of([], std.num.min(c.hi(), r.to)) - from
+            rect(mut v, x + lo.to_f32() * cell, y, std.num.max((hi - lo).to_f32() * cell, 3.0), lancet.app.NOTE_LINE, a.theme.selection, 2.0)
+        }
+        let bytes: Vec<u8> = []
+        d.buf.read([], r.from, r.to, mut bytes)
+        put(mut v, lossy(move bytes), x, y, lancet.app.NOTE_LINE, a.theme.fg, font)
+        if on && k == head {
+            let at_x = x + (d.col_of([], c.head) - from).to_f32() * cell
+            if !a.composing.is_empty() { put(mut v, a.composing, at_x, y, lancet.app.NOTE_LINE, a.theme.accent, font) }
+            if caret_on(a) { rect(mut v, at_x, y + 1.0, 1.5, lancet.app.NOTE_LINE - 2.0, a.theme.caret, 0.0) }
+        }
+    }
+}
+
+fn state_mark(a: lancet.app.App, s: lancet.repo.State) -> (str, ui.Color) {
+    match s {
+        .Added => ("A", a.theme.tones[14])
+        .Unknown => ("U", a.theme.tones[14])
+        .Changed => ("M", a.theme.tones[7])
+        .Deleted => ("D", a.theme.error)
+        .Clash => ("!", a.theme.warning)
+    }
+}
+
+fn changes(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
+    let f = a.frame().side
+    let row = lancet.app.ROW_H
+    let font = label(ui.FACE_REGULAR)
+    rect(mut v, 0.0, 0.0, f.w, f.h, a.theme.side, 0.0)
+    if a.repo.home.is_empty() {
+        if a.repo.loaded { put(mut v, fit(mut v, "Not in a git repository", font, f.w - 28.0), 14.0, lancet.app.SIDE_TOP, 26.0, a.theme.dim, font) }
+        rect(mut v, f.w - 1.0, 0.0, 1.0, f.h, a.theme.border, 0.0)
+        return
+    }
+    let d = a.desk()
+    let n = a.item_count()
+    let first = (a.desk_scroll / row).to_u64()
+    let open: Option<(str, bool)> = if a.tabs.is_empty() { .None } else if a.tabs[a.active].diff is .Some(x) { .Some((x.path.clone(), x.staged)) } else { .None }
+    for k in first..std.num.min(first + (d.list.h / row).to_u64() + 2, n) {
+        let y = d.list.y + k.to_f32() * row - a.desk_scroll
+        match a.item(k) {
+            .Head { staged } => {
+                put(mut v, "${if staged { "Staged" } else { "Changes" }} ${a.repo.list(staged).len()}", 14.0, y, row, a.theme.side_fg, label(ui.FACE_SEMIBOLD))
+                put(mut v, if staged { "−" } else { "+" }, f.w - 25.0, y, row, a.theme.side_fg, ui.Font.sized(14.0, ui.FACE_REGULAR))
+            }
+            .File { staged, ix } => {
+                let e = a.repo.list(staged)[ix]
+                if open is .Some((path, side)) { if side == staged && path == std.path.join(a.repo.home, e.path) { rect(mut v, 6.0, y, f.w - 12.0, row, a.theme.row_on, 5.0) } }
+                let (mark, color) = state_mark(a, e.state)
+                let name = fit(mut v, std.path.file_name(e.path) ?? e.path.clone(), font, f.w - 74.0)
+                put(mut v, name, 14.0, y, row, a.theme.side_fg, font)
+                let used = 14.0 + v.measure_text(name, font) + 7.0
+                let dir = std.path.parent(e.path) ?? ""
+                if dir != "." && f.w - 52.0 - used > 20.0 { put(mut v, fit(mut v, dir, font, f.w - 52.0 - used), used, y, row, a.theme.dim, font) }
+                put(mut v, mark, f.w - 44.0, y, row, color, label(ui.FACE_MEDIUM))
+                put(mut v, if staged { "−" } else { "+" }, f.w - 25.0, y, row, a.theme.dim, ui.Font.sized(14.0, ui.FACE_REGULAR))
+            }
+        }
+    }
+    rect(mut v, 0.0, lancet.app.SIDE_TOP, f.w, d.list.y - lancet.app.SIDE_TOP, a.theme.side, 0.0)
+    if n == 0 && a.repo.loaded { put(mut v, "No changes", 14.0, d.list.y, row, a.theme.dim, font) }
+    let line = if a.repo.branch.is_empty() { "No branch" } else { a.repo.branch.clone() }
+    if a.repo.ahead is .Some(k) { if k > 0 { line.push("  ↑$k") } }
+    if a.repo.behind > 0 { line.push("  ↓${a.repo.behind}") }
+    if a.repo.loaded { put(mut v, fit(mut v, line, font, d.branch.w), d.branch.x, d.branch.y, d.branch.h, a.theme.dim, font) }
+    message(a, mut v, d.message)
+    let committing = a.repo.waits({ j => j is .Commit { .. } })
+    let pushing = a.repo.waits({ j => j is .Push })
+    let staged = a.repo.staged.len()
+    button(a, mut v, d.commit, if committing { "Committing… ×" } else if staged > 0 { "Commit $staged" } else { "Commit" }, committing || a.why_no_commit().is_empty())
+    let ahead = a.repo.ahead ?? 0
+    button(a, mut v, d.push, if pushing { "Pushing… ×" } else if a.repo.upstream.is_empty() && a.repo.can_push() { "Publish" } else if ahead > 0 { "Push $ahead" } else { "Push" }, pushing || a.repo.can_push())
+    let errors = a.error_rows()
+    if !errors.is_empty() {
+        let _ = v.paint_rect(ui.PaintRect { at: d.error, fill: ui.Color.mix_srgb(a.theme.side, a.theme.error, 0.12), radius: 5.0, border_w: 1.0, border_color: ui.Color.mix_srgb(a.theme.side, a.theme.error, 0.4) })
+        for i in 0..errors.len() { put(mut v, errors[i], d.error.x + 8.0, d.error.y + 6.0 + i.to_f32() * 15.0, 15.0, a.theme.fg, ui.Font.sized(lancet.app.NOTE_PT * 0.92, ui.FACE_MONO)) }
+    }
+    rect(mut v, f.w - 1.0, 0.0, 1.0, f.h, a.theme.border, 0.0)
 }
 
 pub fn size_text(n: u64) -> str {

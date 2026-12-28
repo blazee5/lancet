@@ -1,0 +1,160 @@
+namespace lancet.repo
+
+fn sides(old: str, new: str) -> str {
+    let (text, lines) = patch(std.bytes.of_str(old), std.bytes.of_str(new))
+    let rows = (std.text.from_utf8(text) ?? "?").split("\n")
+    let out = ""
+    for i in 0..lines.len() {
+        let l = lines[i]
+        out.push(match l.side { .Same => " ", .Added => "+", .Removed => "-", .Gap => "~" })
+        out.push("${l.old}/${l.new} ${rows[i]};")
+    }
+    assert lines.is_empty() || rows.len() == lines.len()
+    out
+}
+
+test "a comparison lists both sides with their own line numbers and folds what didn't change" {
+    assert sides("a\nb\nc\n", "a\nB\nc\n") == " 1/1 a;-2/2 b;+3/2 B; 3/3 c;"
+    assert sides("", "x\ny\n") == "+1/1 x;+1/2 y;"
+    assert sides("x\ny\n", "") == "-1/1 x;-2/1 y;"
+    assert sides("same\n", "same\n") == ""
+    let old = ""
+    for i in 1..=20 { old.push("l$i\n") }
+    assert sides(old, old.replace("l10\n", "l10\nnew\n")) == "~7/8 ; 8/8 l8; 9/9 l9; 10/10 l10;+11/11 new; 11/12 l11; 12/13 l12; 13/14 l13;~7/15 ;"
+}
+
+test "only the part of a line that changed is marked, never half a letter" {
+    let (_, lines) = patch(std.bytes.of_str("let имя = 1\n"), std.bytes.of_str("let имё = 1\n"))
+    assert lines.len() == 2
+    let old: [u8] = "let имя = 1"
+    let new: [u8] = "let имё = 1"
+    assert std.text.from_utf8_slice(old[lines[0].from..lines[0].to])? == "я"
+    assert std.text.from_utf8_slice(new[lines[1].from..lines[1].to])? == "ё"
+}
+
+test "status output becomes the branch, its distance and two lists" {
+    let r = Repo {}
+    let z = "\0"
+    let text = "# branch.oid abc${z}# branch.head main${z}# branch.upstream origin/main${z}# branch.ab +2 -1${z}1 MM N... 100644 100644 100644 aa bb with space.txt${z}1 A. N... 0 1 1 aa bb dir/new.rs${z}1 .D N... 1 1 0 aa bb gone${z}? extra file${z}u UU N... 1 1 1 1 aa bb cc both${z}"
+    read_status(mut r, std.bytes.of_str(text))
+    assert r.branch == "main" && r.ahead == .Some(2) && r.behind == 1 && r.can_push()
+    assert r.staged == [Entry { path: "with space.txt", state: .Changed }, Entry { path: "dir/new.rs", state: .Added }]
+    assert r.changes == [Entry { path: "with space.txt", state: .Changed }, Entry { path: "gone", state: .Deleted }, Entry { path: "extra file", state: .Unknown }, Entry { path: "both", state: .Clash }]
+    read_status(mut r, std.bytes.of_str("# branch.oid (initial)${z}# branch.head main${z}"))
+    assert !r.born && !r.can_push() && r.staged.is_empty() && r.changes.is_empty()
+    read_status(mut r, std.bytes.of_str("# branch.oid abc${z}# branch.head (detached)${z}"))
+    assert r.branch == "" && !r.can_push()
+    read_status(mut r, std.bytes.of_str("# branch.oid abc${z}# branch.head topic${z}"))
+    assert r.can_push()
+}
+
+test "colors and progress marks are taken out of git's words" {
+    assert calm("\x1b[31mred\x1b[0m one\r\n\x1b[1;32mtwo\x1b[m\n") == "red one\ntwo"
+}
+
+fn settle(mut a: lancet.app.App, mut files: lancet.app.Files, mut d: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    for _ in 0..2000 {
+        let _ = pump(mut a, mut files, mut d)
+        for e in std.mem.take(mut a.effects) {
+            match e {
+                .Diff { path, staged } => show(mut a, mut files, path, staged)
+                .Jump { to } => { lancet.io.open(mut a, mut files, to.path); a.land(files, to) }
+                _ => ()
+            }
+        }
+        if a.repo.busy is .None && a.repo.jobs.is_empty() && !a.repo.stale { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+fn sh(dir: str, script: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script.clone()]
+    cmd.cwd = dir.clone()
+    std.sys.Process.run_status(cmd)?.stdout.trim().clone()
+}
+
+fn tap(mut a: lancet.app.App, files: lancet.app.Files, x: f32, y: f32) {
+    let at = ui.Rect { x: 0.0, y: 0.0, w: a.w, h: a.h }
+    lancet.app.update(mut a, files, .Input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x, y, rect: at, mods: ui.Mods {}, time_ns: 0 }))
+    lancet.app.update(mut a, files, .Input(ui.InputEvent { kind: .Up { button: .Left }, x, y, rect: at, mods: ui.Mods {}, time_ns: 0 }))
+}
+
+fn row_y(a: lancet.app.App, k: u64) -> f32 { a.desk().list.y + (k.to_f32() + 0.5) * lancet.app.ROW_H }
+
+fn walk(home: str, mut a: lancet.app.App, mut files: lancet.app.Files, mut d: Desk, mut seen: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let _ = sh(home, "git init -q --bare far.git && git init -q -b main here && cd here && git config user.name t && git config user.email t@example.com && git config commit.gpgsign false && git config core.hooksPath .git/hooks && git remote add origin ../far.git && printf 'one\\ntwo\\nthree\\n' > a.txt && printf 'x' > '[b] c.txt'")?
+    let here = std.path.join(home, "here")
+    lancet.io.open(mut a, mut files, here)
+    a.changes_on = true
+    settle(mut a, mut files, mut d)
+    seen.push("fresh ${a.repo.branch} ${a.repo.born} ${a.repo.changes.len()} ${a.repo.staged.len()}")
+    tap(mut a, files, a.side_w - 20.0, row_y(a, 0))
+    settle(mut a, mut files, mut d)
+    seen.push("all staged ${a.repo.changes.len()} ${a.repo.staged.len()}")
+    tap(mut a, files, a.side_w - 20.0, row_y(a, 1))
+    settle(mut a, mut files, mut d)
+    seen.push("one back ${a.repo.changes[0].path}")
+    lancet.app.update(mut a, files, .Input(ui.InputEvent { kind: .Text { text: "" }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: a.w, h: a.h }, mods: ui.Mods {}, time_ns: 0 }))
+    let box = a.desk().message
+    tap(mut a, files, box.x + 20.0, box.y + 10.0)
+    a.message.insert([], "# First \"one\"\n\nbody")
+    let go = a.desk().commit
+    tap(mut a, files, go.x + 5.0, go.y + 5.0)
+    settle(mut a, mut files, mut d)
+    seen.push("log ${sh(here, "git log --format=%B")?} | ${lancet.app.field_text(a.message)} | ${a.repo.error}")
+    let far = a.desk().push
+    tap(mut a, files, far.x + 5.0, far.y + 5.0)
+    settle(mut a, mut files, mut d)
+    seen.push("pushed ${sh(home, "git -C far.git rev-parse main")? == sh(here, "git rev-parse HEAD")?} ${a.repo.upstream} ${a.repo.can_push()}")
+    let _ = sh(here, "printf 'one\\nTWO\\nthree\\n' > a.txt")?
+    a.repo.stale = true
+    settle(mut a, mut files, mut d)
+    let k = a.repo.changes.view_of().find_index({ e => e.path == "a.txt" }) ?? 99
+    tap(mut a, files, 30.0, row_y(a, k + 1))
+    settle(mut a, mut files, mut d)
+    seen.push("diff ${a.tabs[a.active].name} ${std.text.from_utf8_slice(files.view(a.active)) ?? "?"}")
+    a.stage(false, ["a.txt"])
+    settle(mut a, mut files, mut d)
+    seen.push("follows ${a.tabs[a.active].name} ${a.tabs.len()}")
+    std.sys.write_text(std.path.join(here, ".git/hooks/pre-commit"), "#!/bin/sh\necho 'no \x1b[31mway\x1b[0m'\nexit 1\n")?
+    let _ = sh(here, "chmod +x .git/hooks/pre-commit")?
+    a.message.insert([], "second")
+    a.commit()
+    settle(mut a, mut files, mut d)
+    seen.push("hook ${a.repo.error} | ${lancet.app.field_text(a.message)}")
+    let _ = sh(here, "rm .git/hooks/pre-commit")?
+    a.commit()
+    settle(mut a, mut files, mut d)
+    seen.push("then ${a.repo.error}| ${a.tabs.len()} ${a.repo.ahead ?? 9}")
+    let _ = sh(home, "git clone -q -b main far.git other && cd other && git config user.name t && git config user.email t@example.com && git config commit.gpgsign false && git config core.hooksPath .git/hooks && git commit -q --allow-empty -m theirs && git push -q")?
+    a.push()
+    settle(mut a, mut files, mut d)
+    seen.push("refused ${a.repo.error.starts_with("The remote has commits you don't have yet.")} ${a.repo.waits({ _ => true })}")
+}
+
+test "staging, committing and pushing work on a real repository" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("lancet")?
+        let home = t.path().clone()
+        let a = lancet.app.App.new(lancet.theme.default_dark())
+        let files = lancet.app.Files.new()
+        let d = Desk.new()
+        let seen: Vec<str> = []
+        let done = try walk(home, mut a, mut files, mut d, mut seen)
+        d.close()
+        files.close()
+        t.close_quiet()
+        assert done.is_ok()
+        assert seen[0] == "fresh main false 2 0"
+        assert seen[1] == "all staged 0 2"
+        assert seen[2] == "one back [b] c.txt"
+        assert seen[3] == "log # First \"one\"\n\nbody |  | "
+        assert seen[4] == "pushed true origin/main false"
+        assert seen[5] == "diff a.txt (diff) one\ntwo\nTWO\nthree"
+        assert seen[6] == "follows a.txt (staged) 1"
+        assert seen[7] == "hook no way | second"
+        assert seen[8] == "then | 0 1"
+        assert seen[9] == "refused true false"
+    }
+}

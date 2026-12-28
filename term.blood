@@ -88,7 +88,7 @@ pub fn App.term_paste(mut a: App, text: str) {
 
 fn App.term_key(mut a: App, files: Files, key: ui.KeyIn, mods: ui.Mods) {
     let bound = lancet.keys.find(a.bindings, key, mods)
-    if mods.cmd || bound == .Some(.Terminal) {
+    if mods.cmd || bound == .Some(.Terminal) || bound == .Some(.Changes) {
         if bound is .Some(c) {
             if c is .Copy { a.term_copy() } else if c is .Paste { a.effects.push(.Paste) } else { a.run(files, c) }
         }

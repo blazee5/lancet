@@ -14,6 +14,8 @@ fn shell(a: lancet.app.App, fd: Option<i32>, mut sh: ui.app.Shell<u64, lancet.ap
     sh.on_change({ i => .Info(i) })
     if a.focused && a.blink < 22 { sh.every("blink", std.time.millis(530), .Blink) }
     if a.has_servers() { sh.every("poll", std.time.millis(if a.is_busy() { 16 } else { 250 }), .Poll) }
+    if a.repo.busy.is_some() { sh.every("git", std.time.millis(40), .Output) }
+    if a.repo.due > 0 { sh.at("changes", a.repo.due, .Output) }
     if fd is .Some(n) { sh.fd(n, .Output) }
     if a.rest_at > 0 && a.wants_moves() { sh.at("rest", a.rest_at, .Rest) }
 }
@@ -46,6 +48,7 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     let pending: lancet.io.Pending = .Calm
     let links = lancet.serve.Links.new()
     let term = lancet.shell.Shell.new()
+    let desk = lancet.repo.Desk.new()
     let r = ui.app.Runner.open<u64, lancet.app.Msg>()
     let pt: f32 = 0.0
     let live = true
@@ -77,9 +80,13 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
                     } else { lancet.io.close(mut a, mut files, ix) }
                 }
                 .Quit => {
+                    let working = a.repo.waits({ j => !(j is .Status) })
                     if a.tabs.view_of().any({ t => t.doc.is_dirty() }) && was != .Quit {
                         pending = .Quit
                         a.note = "There are unsaved changes. Quit again to discard them."
+                    } else if working && was != .Quit {
+                        pending = .Quit
+                        a.note = "Git is still working. Quit again to stop it."
                     } else { live = false }
                 }
                 .Copy { text } => { let _ = r.with_window(WIN) { mut sh => { let _ = sh.clipboard_write(text) } } }
@@ -103,6 +110,8 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
                 .Describe => lancet.io.describe(mut a, files)
                 .Apply { from } => a.apply_incoming(files, from)
                 .Keep => ()
+                .Diff { path, staged } => lancet.repo.show(mut a, mut files, path, staged)
+                .Report => lancet.io.show(mut a, mut files, "git output", "", .None, std.bytes.of_str(a.repo.error))
                 .Restart => lancet.serve.restart(mut a, mut links)
             }
         }
@@ -110,7 +119,11 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             a.note = "Can't write $path"
             past
         } } }
-        if lancet.shell.pump(mut a, mut term) { r.wake_now() }
+        if lancet.shell.pump(mut a, mut term) {
+            lancet.repo.later(mut a)
+            r.wake_now()
+        }
+        if lancet.repo.pump(mut a, mut files, mut desk) { r.wake_now() }
         lancet.git.attach(mut a)
         lancet.serve.attach(mut a, mut links)
         if a.has_servers() {
@@ -151,6 +164,7 @@ pub fn run(shot: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     r.close()
     links.close()
     term.close()
+    desk.close()
     files.close()
     0
 }

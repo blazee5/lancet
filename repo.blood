@@ -1,0 +1,395 @@
+namespace lancet.repo
+
+const MOST_ENTRIES: u64 = 10_000
+const MOST_SHOWN: u64 = 4_194_304
+const CONTEXT: u64 = 3
+const PATIENCE_NS: u64 = 5_000_000_000
+const SETTLE_NS: u64 = 400_000_000
+
+@derive(Copy, Eq)
+pub enum State { Added, Changed, Deleted, Unknown, Clash }
+
+@derive(Eq)
+pub struct Entry { pub path: str, pub state: State }
+
+pub struct Repo {
+    pub home: str = ""
+    pub branch: str = ""
+    pub born: bool = false
+    pub upstream: str = ""
+    pub ahead: Option<u64> = .None
+    pub behind: u64 = 0
+    pub staged: Vec<Entry> = []
+    pub changes: Vec<Entry> = []
+    pub cut: bool = false
+    pub loaded: bool = false
+    pub stale: bool = true
+    pub due: u64 = 0
+    pub jobs: Vec<Job> = []
+    pub busy: Option<Job> = .None
+    pub error: str = ""
+    pub halt: bool = false
+}
+
+@derive(Eq)
+pub enum Job { Status, Stage { paths: Vec<str> }, Unstage { paths: Vec<str> }, Commit { message: str }, Push }
+
+pub fn Repo.list(r: Repo, staged: bool) -> [Entry] from { r } { if staged { r.staged.view_of() } else { r.changes.view_of() } }
+
+pub fn Repo.waits(r: Repo, what: (Job) -> bool) -> bool {
+    if r.busy is .Some(j) { if what(j) { return true } }
+    for j in r.jobs { if what(j) { return true } }
+    false
+}
+
+pub fn Repo.can_push(r: Repo) -> bool {
+    if !r.born || r.branch.is_empty() { return false }
+    let .Some(n) = r.ahead else { return true }
+    n > 0
+}
+
+fn state_of(c: u8) -> State {
+    match c {
+        'A' => .Added
+        'D' => .Deleted
+        'U' => .Clash
+        _ => .Changed
+    }
+}
+
+pub fn read_status(mut r: Repo, out: [u8]) {
+    r.branch = ""
+    r.born = true
+    r.upstream = ""
+    r.ahead = .None
+    r.behind = 0
+    r.staged.clear()
+    r.changes.clear()
+    r.cut = false
+    r.loaded = true
+    let at: u64 = 0
+    while at < out.len() {
+        let end = std.bytes.find_byte(out, at, out.len(), '\0')
+        let line = std.text.from_utf8_slice(out[at..end]) ?? ""
+        at = end + 1
+        if line.starts_with("# ") { read_head(mut r, line[2..line.len()]); continue }
+        if line.len() < 3 { continue }
+        if r.staged.len() + r.changes.len() >= MOST_ENTRIES { r.cut = true; break }
+        let kind = line.byte(0)
+        if kind == '?' { r.changes.push(Entry { path: line[2..line.len()].clone(), state: .Unknown }); continue }
+        let skip: u64 = if kind == '1' { 8 } else if kind == 'u' { 10 } else { continue }
+        let path = after_spaces(line, skip)
+        if path.is_empty() { continue }
+        if kind == 'u' { r.changes.push(Entry { path: path.clone(), state: .Clash }); continue }
+        let (x, y) = (line.byte(2), line.byte(3))
+        if x != '.' { r.staged.push(Entry { path: path.clone(), state: state_of(x) }) }
+        if y != '.' { r.changes.push(Entry { path: path.clone(), state: state_of(y) }) }
+    }
+}
+
+fn after_spaces(line: str, n: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..n {
+        at = (line.find_from(" ", at) ?? line.len()) + 1
+        if at >= line.len() { return "" }
+    }
+    line[at..line.len()].clone()
+}
+
+fn read_head(mut r: Repo, line: str) {
+    let gap = line.find(" ") ?? return
+    let what = line[gap + 1..line.len()].clone()
+    match line[0..gap] {
+        "branch.oid" => r.born = what != "(initial)"
+        "branch.head" => if what != "(detached)" { r.branch = what.clone() }
+        "branch.upstream" => r.upstream = what.clone()
+        "branch.ab" => {
+            let parts = what.split(" ")
+            if parts.len() == 2 && parts[0].len() > 1 && parts[1].len() > 1 {
+                r.ahead = .Some(std.num.parse_u64(parts[0][1..parts[0].len()]) ?? 0)
+                r.behind = std.num.parse_u64(parts[1][1..parts[1].len()]) ?? 0
+            }
+        }
+        _ => ()
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Side { Same, Added, Removed, Gap }
+
+@derive(Copy, Eq)
+pub struct Line { pub side: Side, pub old: u64, pub new: u64, pub from: u64 = 0, pub to: u64 = 0 }
+
+pub struct Diff { pub path: str, pub staged: bool, pub gone: bool = false, pub lines: Vec<Line> = [], pub most: u64 = 0 }
+
+fn starts_of(text: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < text.len() {
+        at = std.bytes.find_byte(text, at, text.len(), '\n') + 1
+        out.push(std.num.min(at, text.len()))
+    }
+    out
+}
+
+fn line_at(text: [u8], starts: Vec<u64>, n: u64) -> [u8] from { text } {
+    let end = starts[n + 1]
+    text[starts[n]..if end > starts[n] && text[end - 1] == '\n' { end - 1 } else { end }]
+}
+
+pub fn patch(old: [u8], new: [u8]) -> (Vec<u8>, Vec<Line>) {
+    let text: Vec<u8> = []
+    let lines: Vec<Line> = []
+    let a = starts_of(old)
+    let b = starts_of(new)
+    let seen: u64 = 0
+    for h in diff.group_hunks(diff.diff_lines(old, new), CONTEXT) {
+        let first = h.edits[0].a_start
+        if first > seen { add(mut text, mut lines, [], Line { side: .Gap, old: first - seen, new: h.edits[0].b_start + 1 }) }
+        let lost: u64 = 0
+        for e in h.edits {
+            match e.op {
+                .Equal => for k in 0..e.a_len { add(mut text, mut lines, line_at(old, a, e.a_start + k), Line { side: .Same, old: e.a_start + k + 1, new: e.b_start + k + 1 }) }
+                .Delete => for k in 0..e.a_len { add(mut text, mut lines, line_at(old, a, e.a_start + k), Line { side: .Removed, old: e.a_start + k + 1, new: e.b_start + 1 }) }
+                .Insert => {
+                    let paired = lost == e.b_len
+                    for k in 0..e.b_len {
+                        let l = Line { side: .Added, old: e.a_start + 1, new: e.b_start + k + 1 }
+                        let now = line_at(new, b, e.b_start + k)
+                        if paired {
+                            let was = line_at(old, a, e.a_start - lost + k)
+                            let (head, tail) = shared(was, now)
+                            if head + tail > 0 {
+                                let i = lines.len() - lost
+                                lines[i].from = head
+                                lines[i].to = was.len() - tail
+                                l.from = head
+                                l.to = now.len() - tail
+                            }
+                        }
+                        add(mut text, mut lines, now, l)
+                    }
+                }
+            }
+            lost = if e.op is .Delete { e.a_len } else { 0 }
+            seen = e.a_start + e.a_len
+        }
+    }
+    let total = a.len() - 1
+    if !lines.is_empty() && total > seen { add(mut text, mut lines, [], Line { side: .Gap, old: total - seen, new: b.len() - (total - seen) }) }
+    (text, lines)
+}
+
+fn add(mut text: Vec<u8>, mut lines: Vec<Line>, bytes: [u8], l: Line) {
+    if !lines.is_empty() { text.push('\n') }
+    text.push_bytes(bytes)
+    lines.push(l)
+}
+
+fn shared(a: [u8], b: [u8]) -> (u64, u64) {
+    let most = std.num.min(a.len(), b.len())
+    let head: u64 = 0
+    while head < most && a[head] == b[head] { head += 1 }
+    while head > 0 && (head < a.len() && a[head] & 0xC0u8 == 0x80u8 || head < b.len() && b[head] & 0xC0u8 == 0x80u8) { head -= 1 }
+    let tail: u64 = 0
+    while tail < most - head && a[a.len() - tail - 1] == b[b.len() - tail - 1] { tail += 1 }
+    while tail > 0 && a[a.len() - tail] & 0xC0u8 == 0x80u8 { tail -= 1 }
+    (head, tail)
+}
+
+pub fn calm(text: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == 0x1Bu8 {
+            i += 1
+            if i < text.len() && text[i] == '[' {
+                i += 1
+                while i < text.len() && (text[i] < 0x40u8 || text[i] > 0x7Eu8) { i += 1 }
+            }
+            i += 1
+            continue
+        }
+        if text[i] == '\n' || text[i] == '\t' || text[i] >= ' ' { out.push(text[i]) }
+        i += 1
+    }
+    lancet.view.lossy(move out).trim().clone()
+}
+
+pub linear struct Desk { priv kids: Vec<std.sys.IoChild>, priv out: std.bytes.Bytes, priv err: std.bytes.Bytes }
+
+pub fn Desk.new() -> Desk { Desk { kids: Vec.new_linear(), out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() } }
+
+pub fn Desk.close(move d: Desk) needs { std.sys.Process } {
+    let Desk { kids, out: _, err: _ } = move d
+    Vec.drain_with(move kids) { move k => std.sys.IoChild.abort(move k) }
+}
+
+fn git(home: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let dirs = lancet.serve.search_path(std.os.env("PATH") ?? "", std.os.env("HOME") ?? "")
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [
+        "PATH=${std.text.join(dirs, ":")}", "GIT_TERMINAL_PROMPT=0", "SSH_ASKPASS=/usr/bin/false", "SSH_ASKPASS_REQUIRE=force", "GIT_EDITOR=true"
+        "git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false"
+    ]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = home.clone()
+    cmd
+}
+
+fn args_of(r: Repo, j: Job) -> Vec<str> {
+    match j {
+        .Status => ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--no-renames"]
+        .Stage { paths } => with_paths(["add", "-A", "--"], paths)
+        .Unstage { paths } => with_paths(["reset", "-q", "--"], paths)
+        .Commit { message } => ["commit", "-m", message.clone()]
+        .Push => if r.upstream.is_empty() { ["push", "-u", "origin", "HEAD"] } else { ["push"] }
+    }
+}
+
+fn with_paths(move head: Vec<str>, paths: Vec<str>) -> Vec<str> {
+    for p in paths { head.push(p.clone()) }
+    head
+}
+
+fn find_home(a: lancet.app.App) -> str needs { std.sys.Fs } {
+    if !a.root.is_empty() { return lancet.git.home_of("${a.root}/.") }
+    if a.tabs.is_empty() { "" } else { lancet.git.home_of(a.tabs[a.active].path) }
+}
+
+pub fn pump(mut a: lancet.app.App, mut files: lancet.app.Files, mut d: Desk) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if a.repo.busy is .None { return start(mut a, mut files, mut d) }
+    if a.repo.halt {
+        a.repo.halt = false
+        a.repo.busy = .None
+        a.repo.stale = true
+        a.note = "Stopped"
+        if d.kids.try_remove(0) is .Some(k) { std.sys.IoChild.abort(move k) }
+        d.out.clear()
+        d.err.clear()
+        return true
+    }
+    drain(mut d)
+    let exit = d.kids[0].try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    let .Some(how) = exit else { return false }
+    drain(mut d)
+    if d.kids.try_remove(0) is .Some(k) { let _ = try std.sys.IoChild.close_exit(move k) }
+    let out = std.mem.replace(mut d.out, std.bytes.Bytes.new())
+    let err = std.mem.replace(mut d.err, std.bytes.Bytes.new())
+    let .Some(job) = std.mem.replace(mut a.repo.busy, .None) else { return false }
+    finish(mut a, mut files, job, how == (std.sys.Exit.Code { code: 0 }), out.view_of(), err.view_of())
+    true
+}
+
+fn drain(mut d: Desk) {
+    for _ in 0..256 { if (d.kids[0].read_stdout_within(mut d.out, 0) catch { std.sys.IoError { .. } => 0 }) == 0 { break } }
+    for _ in 0..256 { if (d.kids[0].read_stderr_within(mut d.err, 0) catch { std.sys.IoError { .. } => 0 }) == 0 { break } }
+}
+
+fn start(mut a: lancet.app.App, mut files: lancet.app.Files, mut d: Desk) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if a.repo.due > 0 && std.perf.now_ns() >= a.repo.due { a.repo.due = 0; a.repo.stale = true }
+    if a.repo.jobs.is_empty() {
+        if !a.repo.stale || !a.side_on { return false }
+        a.repo.stale = false
+        let home = find_home(a)
+        if home != a.repo.home { a.repo = Repo { home, stale: false } }
+        if a.repo.home.is_empty() { a.repo.loaded = true; return true }
+        a.repo.jobs.push(.Status)
+    }
+    let .Some(job) = a.repo.jobs.try_remove(0) else { return false }
+    let cmd = git(a.repo.home, args_of(a.repo, job))
+    let kid = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() }) catch { std.sys.IoError { path, .. } => {
+        a.repo.error = "Can't start $path"
+        return true
+    } }
+    d.kids.push_linear(move kid)
+    a.repo.busy = .Some(job)
+    true
+}
+
+fn finish(mut a: lancet.app.App, mut files: lancet.app.Files, job: Job, ok: bool, out: [u8], err: [u8]) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !(job is .Status) { a.repo.stale = true }
+    if !ok {
+        let text = calm(err)
+        let more = calm(out)
+        if !more.is_empty() { text = if text.is_empty() { more } else { "$text\n$more" } }
+        if text.is_empty() { text = "git failed without saying why" }
+        if job is .Push && (text.contains("(fetch first)") || text.contains("(non-fast-forward)")) {
+            text = "The remote has commits you don't have yet. Run git pull in the terminal, then push again.\n\n$text"
+        }
+        a.repo.error = text
+        return
+    }
+    match job {
+        .Status => {
+            read_status(mut a.repo, out)
+            refresh(mut a, mut files)
+            return
+        }
+        .Stage { .. } | .Unstage { .. } => ()
+        .Commit { .. } => {
+            a.message = lancet.doc.Doc.new([])
+            for t in mut a.tabs { t.tracked = false }
+            a.note = "Committed ${calm(out).split("\n")[0]}"
+        }
+        .Push => a.note = "Pushed ${a.repo.branch}"
+    }
+    a.repo.error = ""
+}
+
+pub fn later(mut a: lancet.app.App) { if a.side_on { a.repo.due = std.perf.now_ns() + SETTLE_NS } }
+
+fn blob(home: str, spec: str) -> Vec<u8> needs { std.sys.Env, std.sys.Process } {
+    let cmd = git(home, ["cat-file", "blob", spec.clone()])
+    cmd.timeout_ns = PATIENCE_NS
+    let got = std.sys.run_bytes(cmd, MOST_SHOWN + 1) catch { std.sys.IoError { .. } => return [] }
+    got.stdout.clone()
+}
+
+fn on_disk(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.len > MOST_SHOWN { return Vec.filled<u8>(MOST_SHOWN + 1, 0) }
+        std.sys.Fs.read(path)?
+    } catch { std.sys.IoError { .. } => [] }
+}
+
+pub fn show(mut a: lancet.app.App, mut files: lancet.app.Files, path: str, staged: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(k) = a.repo.list(staged).find_index({ e => e.path == path }) else { return }
+    let state = a.repo.list(staged)[k].state
+    let full = std.path.join(a.repo.home, path)
+    let old: Vec<u8> = if state is .Unknown || staged && state is .Added { [] } else { blob(a.repo.home, if staged { "HEAD:$path" } else if state is .Clash { ":2:$path" } else { ":$path" }) }
+    let new: Vec<u8> = if state is .Deleted { [] } else if staged { blob(a.repo.home, ":$path") } else { on_disk(full) }
+    let d = Diff { path: full.clone(), staged, gone: state is .Deleted }
+    let text: Vec<u8> = []
+    if std.num.max(old.len(), new.len()) > MOST_SHOWN { text.push_str("This file is too large to compare here.") } else if std.bytes.find_byte(old, 0, old.len(), '\0') < old.len() || std.bytes.find_byte(new, 0, new.len(), '\0') < new.len() { text.push_str("This is not a text file.") } else {
+        let (made, lines) = patch(old, new)
+        text = made
+        d.lines = lines
+        for l in d.lines { if !(l.side is .Gap) { d.most = std.num.max(d.most, std.num.max(l.old, l.new)) } }
+        if d.lines.is_empty() { text.push_str("The text is the same. Only the file itself changed, for example its permissions.") }
+    }
+    let name = std.path.file_name(path) ?? path.clone()
+    lancet.io.show(mut a, mut files, "$name (${if staged { "staged" } else { "diff" }})", full, .Some(d), text)
+}
+
+fn refresh(mut a: lancet.app.App, mut files: lancet.app.Files) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(k) = a.tabs.view_of().find_index({ t => t.diff.is_some() }) else { return }
+    let .Some(d) = a.tabs[k].diff.clone() else { return }
+    let head = "${a.repo.home}/"
+    if !d.path.starts_with(head) { return }
+    let path = d.path[head.len()..d.path.len()].clone()
+    for staged in [d.staged, !d.staged] {
+        if !a.repo.list(staged).any({ e => e.path == path }) { continue }
+        let (active, focus) = (a.active, a.focus)
+        show(mut a, mut files, path, staged)
+        if active != k { a.select_tab(files, active) }
+        a.focus = focus
+        return
+    }
+    let focus = a.focus
+    let note = a.note.clone()
+    lancet.io.close(mut a, mut files, k)
+    a.note = note
+    if focus is .Message { a.focus = focus }
+}

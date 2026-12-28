@@ -7,6 +7,7 @@ pub fn main() -> u8 {
         let files = lancet.app.Files.new()
         let links = lancet.serve.Links.new()
         let term = lancet.shell.Shell.new()
+        let desk = lancet.repo.Desk.new()
         let shelf = lancet.io.find_themes(std.os.env("HOME") ?? "")
         let sh = ui.Window.open(a.w, a.h, "lancet", ui.tokens.Theme.Dark, ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(a.w, a.h) }.headless_mode(.Retina2x))
         let w = ui.Scene.open<lancet.app.Msg>(256, a.w, a.h)
@@ -21,6 +22,7 @@ pub fn main() -> u8 {
                 let until = std.perf.now_ns() + (std.num.parse_u64(arg[5..arg.len()]) ?? 0) * 1_000_000
                 while std.perf.now_ns() < until {
                     let _ = lancet.shell.pump(mut a, mut term)
+                    let _ = lancet.repo.pump(mut a, mut files, mut desk)
                     lancet.serve.attach(mut a, mut links)
                     lancet.serve.pump(mut a, files, mut links)
                     lancet.app.update(mut a, files, .Poll)
@@ -57,6 +59,8 @@ pub fn main() -> u8 {
                         lancet.io.open(mut a, mut files, to.path)
                         a.land(files, to)
                     }
+                    .Diff { path, staged } => lancet.repo.show(mut a, mut files, path, staged)
+                    .Report => lancet.io.show(mut a, mut files, "git output", "", .None, std.bytes.of_str(a.repo.error))
                     .Describe => lancet.io.describe(mut a, files)
                     .Apply { from } => a.apply_incoming(files, from)
                     _ => ()
@@ -75,6 +79,7 @@ pub fn main() -> u8 {
         sh.close()
         links.close()
         term.close()
+        desk.close()
         files.close()
         0
     }

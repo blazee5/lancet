@@ -1,0 +1,217 @@
+namespace lancet.app
+
+pub const NOTE_PT: f32 = 12.0
+pub const NOTE_LINE: f32 = 17.0
+const NOTE_ROWS: u64 = 8
+const ERROR_ROWS: u64 = 7
+
+pub struct Desk { pub branch: ui.Rect, pub message: ui.Rect, pub commit: ui.Rect, pub push: ui.Rect, pub error: ui.Rect, pub list: ui.Rect }
+
+@derive(Copy, Eq)
+pub enum Item { Head { staged: bool }, File { staged: bool, ix: u64 } }
+
+pub struct NoteRow { pub line: u64, pub from: u64, pub to: u64 }
+
+pub fn App.note_cell(a: App) -> f32 { a.cell * NOTE_PT / a.font_pt }
+
+fn App.fit_message(mut a: App) { a.message.wrap = std.num.max(((a.side_w - 40.0) / a.note_cell()).to_u64(), 8) }
+
+pub fn App.note_rows(a: App) -> Vec<NoteRow> {
+    let out: Vec<NoteRow> = []
+    for n in 0..a.message.buf.lines() {
+        let start = a.message.buf.line_start([], n)
+        let segs = a.message.segs([], n)
+        for k in 0..segs.len() { out.push(NoteRow { line: n, from: start + segs[k].at, to: if k + 1 < segs.len() { start + segs[k + 1].at } else { a.message.buf.line_end([], n) } }) }
+    }
+    out
+}
+
+pub fn App.note_top(a: App, rows: Vec<NoteRow>) -> u64 { a.note_row(rows, a.message.main().head).saturating_sub(NOTE_ROWS - 1) }
+
+pub fn App.note_row(a: App, rows: Vec<NoteRow>, at: u64) -> u64 { std.slice.partition_point(rows.view_of()) { r => r.from <= at }.saturating_sub(1) }
+
+pub fn App.error_rows(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    let cols = std.num.max(((a.side_w - 36.0) / (a.note_cell() * 0.92)).to_u64(), 8)
+    for line in a.repo.error.lines() {
+        let from: u64 = 0
+        loop {
+            if out.len() == ERROR_ROWS {
+                out[ERROR_ROWS - 1] = "Click to read all of it"
+                return out
+            }
+            let to = line.floor_char_boundary(std.num.min(from + cols, line.len()))
+            if to < line.len() { if last_space(line, from, to) is .Some(s) { to = s + 1 } }
+            if to <= from { to = line.len() }
+            out.push(line[from..to].clone())
+            from = to
+            if from >= line.len() { break }
+        }
+    }
+    out
+}
+
+fn last_space(s: str, from: u64, to: u64) -> Option<u64> {
+    let i = to
+    while i > from + 1 {
+        i -= 1
+        if s.byte(i) == ' ' { return .Some(i) }
+    }
+    .None
+}
+
+pub fn App.desk(a: App) -> Desk {
+    let w = a.side_w - 1.0
+    let rows = std.num.clamp(a.note_rows().len(), 3, NOTE_ROWS).to_f32()
+    let message = box(10.0, SIDE_TOP + 28.0, w - 20.0, rows * NOTE_LINE + 12.0)
+    let y = message.y + message.h + 8.0
+    let half = (w - 28.0) / 2.0
+    let errors = a.error_rows().len().to_f32()
+    let error = box(10.0, y + 34.0, w - 20.0, if errors > 0.0 { errors * 15.0 + 12.0 } else { 0.0 })
+    let top = error.y + (if errors > 0.0 { error.h + 8.0 } else { 0.0 })
+    Desk {
+        branch: box(14.0, SIDE_TOP, w - 28.0, 26.0), message, commit: box(10.0, y, half, 26.0), push: box(18.0 + half, y, half, 26.0), error
+        list: box(0.0, top, w, a.h - STATUS_H - top)
+    }
+}
+
+pub fn App.item_count(a: App) -> u64 { (if a.repo.staged.is_empty() { 0 } else { a.repo.staged.len() + 1 }) + (if a.repo.changes.is_empty() { 0 } else { a.repo.changes.len() + 1 }) }
+
+pub fn App.item(a: App, k: u64) -> Item {
+    let first = if a.repo.staged.is_empty() { 0 } else { a.repo.staged.len() + 1 }
+    if k < first { return if k == 0 { .Head { staged: true } } else { .File { staged: true, ix: k - 1 } } }
+    if k == first { .Head { staged: false } } else { .File { staged: false, ix: k - first - 1 } }
+}
+
+fn App.scroll_desk(mut a: App, by: f32) {
+    let most = std.num.max(a.item_count().to_f32() * ROW_H - a.desk().list.h + 16.0, 0.0)
+    a.desk_scroll = std.num.clamp(a.desk_scroll + by, 0.0, most)
+}
+
+fn App.toggle_changes(mut a: App) {
+    if a.side_on && a.changes_on && a.focus is .Message {
+        a.changes_on = false
+        a.focus = .Text
+        return
+    }
+    a.show_changes()
+    a.focus = .Message
+}
+
+fn App.show_changes(mut a: App) {
+    a.side_on = true
+    a.changes_on = true
+    a.repo.stale = true
+}
+
+fn App.press_side(mut a: App, x: f32, y: f32, clicks: u64) {
+    if y < TABS_H { return }
+    if y < SIDE_TOP {
+        if x < a.side_w / 2.0 {
+            a.changes_on = false
+            if a.focus is .Message { a.focus = .Text }
+            if a.root.is_empty() { a.effects.push(.PickFolder) }
+        } else { a.show_changes() }
+        return
+    }
+    if !a.changes_on { a.click_tree(y); return }
+    if a.repo.home.is_empty() { return }
+    let d = a.desk()
+    if inside(d.message, x, y) {
+        a.focus = .Message
+        let at = a.message_at(x, y)
+        a.message.set_carets([if clicks == 1 { lancet.doc.Caret.at(at) } else { a.message.word_at([], at) }])
+        if clicks == 1 { a.drag = .Message { from: at } }
+        return
+    }
+    if inside(d.commit, x, y) { a.commit(); return }
+    if inside(d.push, x, y) { a.push(); return }
+    if inside(d.error, x, y) { a.effects.push(.Report); return }
+    if !inside(d.list, x, y) { return }
+    let k = ((y - d.list.y + a.desk_scroll) / ROW_H).to_u64()
+    if k >= a.item_count() { return }
+    let button = x > d.list.w - 32.0
+    match a.item(k) {
+        .Head { staged } => if button { a.stage_all(staged) }
+        .File { staged, ix } => {
+            let path = a.repo.list(staged)[ix].path.clone()
+            if button { a.stage(staged, [path]) } else { a.effects.push(.Diff { path, staged }) }
+        }
+    }
+}
+
+fn App.message_at(a: App, x: f32, y: f32) -> u64 {
+    let r = a.desk().message
+    let rows = a.note_rows()
+    let k = std.num.min(a.note_top(rows) + (std.num.max(y - r.y - 6.0, 0.0) / NOTE_LINE).to_u64(), rows.len() - 1)
+    let segs = a.message.segs([], rows[k].line)
+    let seg = lancet.doc.seg_at(segs, rows[k].from - a.message.buf.line_start([], rows[k].line))
+    a.message.at_row([], rows[k].line, segs, seg, (std.num.max(x - r.x - 9.0, 0.0) / a.note_cell() + 0.5).to_u64())
+}
+
+fn App.act_message(mut a: App, what: Act) {
+    a.repo.halt = false
+    match what {
+        .Type(s) => a.message.insert([], s)
+        .Newline => a.message.insert([], "\n")
+        .Paste(s) => a.message.paste([], s)
+        .Tab | .Outdent => ()
+        _ => act(mut a.message, [], what, false)
+    }
+}
+
+fn App.stage(mut a: App, staged: bool, move paths: Vec<str>) {
+    if !staged {
+        for t in a.tabs {
+            if t.doc.is_dirty() && paths.view_of().any({ p => std.path.join(a.repo.home, p) == t.path }) { a.note = "${t.name} has unsaved changes; only the saved text was staged" }
+        }
+    }
+    a.repo.jobs.push(if staged { .Unstage { paths: move paths } } else { .Stage { paths: move paths } })
+}
+
+fn App.stage_all(mut a: App, staged: bool) {
+    if !a.repo.loaded || a.repo.home.is_empty() { a.show_changes(); return }
+    if a.repo.list(staged).is_empty() { a.note = if staged { "Nothing is staged" } else { "No changes to stage" }; return }
+    if a.repo.cut { a.note = "Too many files to do at once here. Use git in the terminal."; return }
+    a.stage(staged, [e.path.clone() for e in a.repo.list(staged)])
+}
+
+pub fn App.why_no_commit(a: App) -> str {
+    if a.repo.waits({ j => j is .Commit { .. } }) { return "Already committing" }
+    if a.repo.staged.is_empty() { return "Nothing is staged. Press + next to a file, or next to Changes for all of them." }
+    if field_text(a.message).trim().is_empty() { return "Write a commit message first" }
+    ""
+}
+
+fn App.commit(mut a: App) {
+    if a.repo.busy is .Some(j) { if j is .Commit { .. } { a.repo.halt = true; return } }
+    if !a.changes_on || !a.side_on { a.show_changes(); a.focus = .Message; return }
+    let why = a.why_no_commit()
+    if !why.is_empty() { a.note = why; return }
+    a.repo.error = ""
+    a.repo.jobs.push(.Commit { message: field_text(a.message).trim().clone() })
+}
+
+fn App.push(mut a: App) {
+    if a.repo.busy is .Some(j) { if j is .Push { a.repo.halt = true; return } }
+    if !a.changes_on || !a.side_on { a.show_changes(); return }
+    if a.repo.waits({ j => j is .Push }) { return }
+    if !a.repo.can_push() {
+        a.note = if a.repo.branch.is_empty() { "Switch to a branch before pushing" } else if !a.repo.born { "There are no commits yet" } else { "Everything is already pushed" }
+        return
+    }
+    a.repo.error = ""
+    a.repo.jobs.push(.Push)
+}
+
+fn App.open_line(mut a: App, files: Files) -> bool {
+    if a.tabs.is_empty() { return false }
+    let t = a.tabs[a.active]
+    let .Some(d) = t.diff else { return false }
+    if d.gone { a.note = "This file was deleted"; return true }
+    let k = t.doc.buf.line_of(files.view(a.active), t.doc.main().head)
+    let line = if k < d.lines.len() { d.lines[k].new.saturating_sub(1) } else { 0 }
+    let to = Target { path: d.path.clone(), line, col: 0, utf8: true }
+    a.effects.push(.Jump { to })
+    true
+}
