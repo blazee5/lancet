@@ -1,0 +1,23 @@
+namespace lancet.icon
+
+test "a well-known name wins over its extension, and case doesn't matter" {
+    assert kind_of("CMakeLists.txt") == .Build
+    assert kind_of("package.lock") == .Lock
+    assert kind_of("LICENSE") == .Prose
+    assert kind_of("README.MD") == .Prose
+    assert kind_of("Photo.PNG") == .Picture
+}
+
+test "dot files and names without an extension still get an icon" {
+    assert kind_of(".gitignore") == .Git
+    assert kind_of(".env.local") == .Data
+    assert kind_of("Makefile") == .Build
+    assert kind_of("lancet") == .Plain
+    assert kind_of("") == .Plain
+}
+
+test "a name with several dots goes by the last one" {
+    assert kind_of("app.test.ts") == .Code
+    assert kind_of("backup.json.gz") == .Archive
+    assert kind_of("view.blood") == .Blood
+}

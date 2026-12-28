@@ -1,0 +1,60 @@
+namespace lancet.icon
+
+pub const SIZE: f32 = 16.0
+
+@derive(Eq, Show, Copy)
+pub enum Kind { Folder, Blood, Swift, Code, Data, Prose, Picture, Script, Git, Lock, Build, Archive, Plain }
+
+pub fn kind_of(name: str) -> Kind {
+    let low = std.text.ascii_lower_str(name)
+    match low {
+        "makefile" | "justfile" | "cmakelists.txt" | "dockerfile" | "build.zig" | "build.rs" => return .Build
+        "license" | "readme" | "changelog" | "authors" => return .Prose
+        "package.lock" | "go.sum" => return .Lock
+        _ => ()
+    }
+    if low.starts_with(".git") { return .Git }
+    if low.starts_with(".env") { return .Data }
+    match std.path.extension(low) ?? "" {
+        "blood" => .Blood
+        "swift" => .Swift
+        "rs" | "go" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "m" | "mm" | "zig" | "lua" | "py" | "pyi" | "rb" | "php" | "java" | "kt" | "cs" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "vue" | "svelte" | "html" | "css" | "scss" | "sql" => .Code
+        "json" | "jsonc" | "toml" | "yaml" | "yml" | "xml" | "plist" | "ini" | "conf" | "csv" => .Data
+        "md" | "mdx" | "txt" | "log" | "rst" | "pdf" => .Prose
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "icns" | "heic" => .Picture
+        "sh" | "bash" | "zsh" | "fish" => .Script
+        "lock" => .Lock
+        "zip" | "tar" | "gz" | "xz" | "zst" | "dmg" => .Archive
+        _ => .Plain
+    }
+}
+
+pub fn symbol(k: Kind) -> str {
+    match k {
+        .Folder => "folder.fill"
+        .Blood => "drop.fill"
+        .Swift => "swift"
+        .Code => "chevron.left.forwardslash.chevron.right"
+        .Data => "curlybraces"
+        .Prose => "doc.text"
+        .Picture => "photo"
+        .Script => "terminal"
+        .Git => "arrow.triangle.branch"
+        .Lock => "lock"
+        .Build => "hammer"
+        .Archive => "archivebox"
+        .Plain => "doc"
+    }
+}
+
+pub fn color(t: lancet.theme.Theme, k: Kind) -> ui.Color {
+    match k {
+        .Blood | .Git => t.tones[lancet.theme.tone_index(.Keyword)]
+        .Swift | .Data => t.tones[lancet.theme.tone_index(.Number)]
+        .Folder | .Code => t.tones[lancet.theme.tone_index(.Function)]
+        .Picture => t.tones[lancet.theme.tone_index(.Property)]
+        .Script => t.tones[lancet.theme.tone_index(.StringLit)]
+        .Build => t.tones[lancet.theme.tone_index(.Type)]
+        .Prose | .Lock | .Archive | .Plain => t.dim
+    }
+}

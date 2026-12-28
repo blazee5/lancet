@@ -60,7 +60,7 @@ swiftc -O compare/launch.swift -o launch
 - **Word wrap** with `⌥Z`.
 - **Picks up where you left off.** Folder, tabs, theme and font size come back after a restart.
 - **Your VS Code setup.** Reads the themes you have installed and your `keybindings.json`.
-- **Files and commands.** Folder tree, tabs, `⌘P` for files, `⌘⇧P` for commands.
+- **Files and commands.** Folder tree, tabs, `⌘P` for files, `⌘⇧P` for commands. File icons take their colors from your theme.
 - **Shortcuts work in a Russian layout** without switching.
 
 ![Searching a 1 GB log](docs/big-file.png)
@@ -138,7 +138,7 @@ The file is mapped into memory and never copied. Edits live in a [piece table](t
 either at the original bytes or at the text you typed. Undo swaps slices back. An index with one entry per 8 KB finds
 any line without scanning the file. Only the lines on screen are highlighted and drawn.
 
-About 8,100 lines of Blood, tests included. Run them with `blood test`.
+About 8,200 lines of Blood, tests included. Run them with `blood test`.
 
 ## License
 

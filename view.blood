@@ -16,6 +16,7 @@ pub fn draw(a: lancet.app.App, files: lancet.app.Files, mut v: ui.View<lancet.ap
             terminal(a, mut v)
             status(a, files, mut v)
         }
+        v.stack("faces", fill) { mut v => tab_icons(a, mut v) }
         if !a.tabs.is_empty() && (a.choices.open || a.tip.open) { v.stack("hints", fill) { mut v => hints(a, files, mut v) } }
         if a.palette.open { v.stack("popup", fill) { mut v => popup(a, mut v) } }
     }
@@ -35,6 +36,18 @@ fn put(mut v: ui.View<lancet.app.Msg>, s: str, x: f32, y: f32, h: f32, color: ui
     if s.is_empty() { return }
     let size = std.f32.round(font.size_pt * 1.2)
     let _ = v.paint_text(s, ui.PaintText { at: ui.Rect { x, y: snap(y + (h - size) / 2.0), w: 4000.0, h: size }, color, font })
+}
+
+@derive(Copy)
+struct Mark { x: f32, y: f32, kind: lancet.icon.Kind }
+
+fn icons(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>, marks: Vec<Mark>) {
+    let size = lancet.icon.SIZE
+    for i in 0..marks.len() {
+        let m = marks[i]
+        let spec = ui.IconSpec { pt_size: TEXT_PT, tint: .Color { color: lancet.icon.color(a.theme, m.kind) } }
+        v.stack_ix(i, ui.Box { pad: ui.Insets { left: m.x, top: m.y } }) { mut v => v.icon("icon", lancet.icon.symbol(m.kind), ui.Size { w: size, h: size }, spec) }
+    }
 }
 
 fn label(face: u8) -> ui.Font { ui.Font.sized(TEXT_PT, face) }
@@ -340,14 +353,29 @@ fn tabs(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
             rect(mut v, x, 0.0, w, 2.0, a.theme.accent, 0.0)
         }
         rect(mut v, x + w - 1.0, 0.0, 1.0, f.tabs.h, a.theme.border, 0.0)
-        let name = fit(mut v, a.tabs[i].name, label(ui.FACE_REGULAR), w - 46.0)
-        put(mut v, name, x + 14.0, 0.0, f.tabs.h, if on { a.theme.tab_fg } else { a.theme.dim }, label(ui.FACE_REGULAR))
+        let from = tab_text(w)
+        let name = fit(mut v, a.tabs[i].name, label(ui.FACE_REGULAR), w - from - 32.0)
+        put(mut v, name, x + from, 0.0, f.tabs.h, if on { a.theme.tab_fg } else { a.theme.dim }, label(ui.FACE_REGULAR))
         if a.tabs[i].doc.is_dirty() {
             rect(mut v, x + w - 21.0, f.tabs.h / 2.0 - 3.5, 7.0, 7.0, a.theme.tab_fg, 3.5)
         } else if on {
             put(mut v, "×", x + w - 21.0, 0.0, f.tabs.h, a.theme.dim, ui.Font.sized(14.0, ui.FACE_REGULAR))
         }
     }
+}
+
+fn tab_text(w: f32) -> f32 { if w < 90.0 { 14.0 } else { 34.0 } }
+
+fn tab_icons(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
+    let f = a.frame()
+    let w = a.tab_w()
+    if tab_text(w) < 20.0 { return }
+    let marks: Vec<Mark> = []
+    for i in 0..a.tabs.len() {
+        let name = if a.tabs[i].diff is .Some(d) { std.path.file_name(d.path) ?? "" } else { a.tabs[i].name.clone() }
+        marks.push(Mark { x: f.tabs.x + i.to_f32() * w + 12.0, y: (f.tabs.h - lancet.icon.SIZE) / 2.0, kind: lancet.icon.kind_of(name) })
+    }
+    icons(a, mut v, marks)
 }
 
 fn field(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>, at: ui.Rect, d: lancet.doc.Doc, hint: str, on: bool) {
@@ -402,6 +430,7 @@ fn side(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
     rect(mut v, 0.0, 0.0, f.w, f.h, a.theme.side, 0.0)
     let first = (a.tree_scroll / lancet.app.ROW_H).to_u64()
     let open = if a.tabs.is_empty() { "" } else { a.tabs[a.active].path.clone() }
+    let marks: Vec<Mark> = []
     for i in first..std.num.min(first + (f.h / lancet.app.ROW_H).to_u64() + 2, a.tree.len()) {
         let n = a.tree[i]
         let y = lancet.app.SIDE_TOP + i.to_f32() * lancet.app.ROW_H - a.tree_scroll
@@ -409,10 +438,12 @@ fn side(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
         let x = 14.0 + n.depth.to_f32() * 14.0
         if n.path == open { rect(mut v, 6.0, y, f.w - 12.0, lancet.app.ROW_H, a.theme.row_on, 5.0) }
         if n.dir { put(mut v, if n.open { "▾" } else { "▸" }, x, y, lancet.app.ROW_H, a.theme.dim, label(ui.FACE_REGULAR)) }
-        let name = fit(mut v, n.name, label(ui.FACE_REGULAR), f.w - x - 24.0)
-        put(mut v, name, x + 14.0, y, lancet.app.ROW_H, if n.path == open { a.theme.tab_fg } else { a.theme.side_fg }, label(ui.FACE_REGULAR))
+        marks.push(Mark { x: x + 13.0, y: y + (lancet.app.ROW_H - lancet.icon.SIZE) / 2.0, kind: if n.dir { .Folder } else { lancet.icon.kind_of(n.name) } })
+        let name = fit(mut v, n.name, label(ui.FACE_REGULAR), f.w - x - 44.0)
+        put(mut v, name, x + 34.0, y, lancet.app.ROW_H, if n.path == open { a.theme.tab_fg } else { a.theme.side_fg }, label(ui.FACE_REGULAR))
     }
     rect(mut v, f.w - 1.0, 0.0, 1.0, f.h, a.theme.border, 0.0)
+    icons(a, mut v, marks)
 }
 
 fn root_name(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
@@ -495,6 +526,7 @@ fn changes(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
     let d = a.desk()
     let n = a.item_count()
     let first = (a.desk_scroll / row).to_u64()
+    let marks: Vec<Mark> = []
     let open: Option<(str, bool)> = if a.tabs.is_empty() { .None } else if a.tabs[a.active].diff is .Some(x) { .Some((x.path.clone(), x.staged)) } else { .None }
     for k in first..std.num.min(first + (d.list.h / row).to_u64() + 2, n) {
         let y = d.list.y + k.to_f32() * row - a.desk_scroll
@@ -507,9 +539,11 @@ fn changes(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
                 let e = a.repo.list(staged)[ix]
                 if open is .Some((path, side)) { if side == staged && path == std.path.join(a.repo.home, e.path) { rect(mut v, 6.0, y, f.w - 12.0, row, a.theme.row_on, 5.0) } }
                 let (mark, color) = state_mark(a, e.state)
-                let name = fit(mut v, std.path.file_name(e.path) ?? e.path.clone(), font, f.w - 74.0)
-                put(mut v, name, 14.0, y, row, a.theme.side_fg, font)
-                let used = 14.0 + v.measure_text(name, font) + 7.0
+                let name = std.path.file_name(e.path) ?? e.path.clone()
+                marks.push(Mark { x: 12.0, y: y + (row - lancet.icon.SIZE) / 2.0, kind: lancet.icon.kind_of(name) })
+                name = fit(mut v, name, font, f.w - 94.0)
+                put(mut v, name, 34.0, y, row, a.theme.side_fg, font)
+                let used = 34.0 + v.measure_text(name, font) + 7.0
                 let dir = std.path.parent(e.path) ?? ""
                 if dir != "." && f.w - 52.0 - used > 20.0 { put(mut v, fit(mut v, dir, font, f.w - 52.0 - used), used, y, row, a.theme.dim, font) }
                 put(mut v, mark, f.w - 44.0, y, row, color, label(ui.FACE_MEDIUM))
@@ -517,8 +551,16 @@ fn changes(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
             }
         }
     }
+    icons(a, mut v, marks)
+    v.stack("desk", ui.Box { h: .Fill }) { mut v => desk(a, mut v, d) }
+}
+
+fn desk(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>, d: lancet.app.Desk) {
+    let f = a.frame().side
+    let row = lancet.app.ROW_H
+    let font = label(ui.FACE_REGULAR)
     rect(mut v, 0.0, lancet.app.SIDE_TOP, f.w, d.list.y - lancet.app.SIDE_TOP, a.theme.side, 0.0)
-    if n == 0 && a.repo.loaded { put(mut v, "No changes", 14.0, d.list.y, row, a.theme.dim, font) }
+    if a.item_count() == 0 && a.repo.loaded { put(mut v, "No changes", 14.0, d.list.y, row, a.theme.dim, font) }
     let line = if a.repo.branch.is_empty() { "No branch" } else { a.repo.branch.clone() }
     if a.repo.ahead is .Some(k) { if k > 0 { line.push("  ↑$k") } }
     if a.repo.behind > 0 { line.push("  ↓${a.repo.behind}") }
@@ -615,6 +657,7 @@ fn popup(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
     }
     let first = a.palette.pick.saturating_sub(a.popup_rows() - 1)
     let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let marks: Vec<Mark> = []
     for i in first..std.num.min(first + a.popup_rows(), a.palette.shown.len()) {
         let y = f.y + 44.0 + (i - first).to_f32() * row
         let k = a.palette.shown[i]
@@ -625,6 +668,10 @@ fn popup(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
         let head = fit(mut v, place, font, f.w * 0.45)
         let rest = item[cut..item.len()].trim_start()
         let x = f.x + 16.0 + (if cut > 0 { v.measure_text(head, font) + 14.0 } else { 0.0 })
+        if a.palette.mode is .Files {
+            marks.push(Mark { x: x - 2.0, y: y + (row - lancet.icon.SIZE) / 2.0, kind: lancet.icon.kind_of(std.path.file_name(item) ?? "") })
+            x += 21.0
+        }
         put(mut v, head, f.x + 16.0, y, row, a.theme.dim, font)
         put(mut v, fit(mut v, rest, font, f.x + f.w - x - (if a.palette.mode is .Commands { 114.0 } else { 18.0 })), x, y, row, a.theme.fg, font)
         if a.palette.mode is .Commands {
@@ -633,6 +680,7 @@ fn popup(a: lancet.app.App, mut v: ui.View<lancet.app.Msg>) {
             put(mut v, keys, f.x + f.w - w - 18.0, y, row, a.theme.dim, font)
         }
     }
+    icons(a, mut v, marks)
 }
 
 fn cell_color(a: lancet.app.App, p: vt.Palette, c: vt.Color, other: ui.Color) -> ui.Color {
